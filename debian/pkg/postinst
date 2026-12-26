@@ -1,0 +1,72 @@
+#!/bin/sh
+set -e
+
+install -d -m 0755 /var/lib/virtagentos/vms /var/lib/virtagentos/disks \
+  /var/lib/virtagentos/images /var/lib/virtagentos/tasks \
+  /var/lib/virtagentos/tmp /var/lib/virtagentos/tap-bridge \
+  /var/lib/virtagentos/serial /var/lib/virtagentos/vnc-tls \
+  /var/lib/virtagentos/updates /var/lib/virtagentos/updates/backups
+install -d -m 0700 /var/lib/virtagentos/secrets
+install -d -m 0755 /data
+
+# libvirt P0 configuration: run QEMU as root so qemu-ifup can configure the bridge.
+if [ -f /etc/libvirt/qemu.conf ]; then
+  if ! grep -q 'VirtAgentOS Debian overrides' /etc/libvirt/qemu.conf; then
+    cat >> /etc/libvirt/qemu.conf <<'EOF'
+
+# --- VirtAgentOS Debian overrides ---
+user = "root"
+group = "root"
+dynamic_ownership = 1
+EOF
+  fi
+fi
+# Debian libvirt exposes unix sockets by default; explicitly disable TLS/TCP
+# listeners so libvirtd does not require a CA certificate on a minimal install.
+if [ -f /etc/libvirt/libvirtd.conf ] && ! grep -q '^# VirtAgentOS: local unix socket only' /etc/libvirt/libvirtd.conf; then
+  cat >> /etc/libvirt/libvirtd.conf <<'EOF'
+
+# VirtAgentOS: local unix socket only (no TLS/TCP listener)
+listen_tls = 0
+listen_tcp = 0
+EOF
+fi
+
+# AppArmor local allowances for VirtAgentOS data and tap helpers.
+install -d -m 0755 /etc/apparmor.d/local/abstractions
+if [ -f /etc/apparmor.d/local/abstractions/libvirt-qemu ] || [ -d /etc/apparmor.d ]; then
+  if ! grep -q '/var/lib/virtagentos/' /etc/apparmor.d/local/abstractions/libvirt-qemu 2>/dev/null; then
+    cat >> /etc/apparmor.d/local/abstractions/libvirt-qemu <<'EOF'
+
+# VirtAgentOS disks, ISO images under /data and tap helpers
+/var/lib/virtagentos/** rwk,
+/data/** rwk,
+/usr/libexec/virtagentos/qemu-ifup ix,
+/usr/libexec/virtagentos/qemu-ifdown ix,
+EOF
+  fi
+fi
+if ! grep -q '/var/lib/virtagentos/' /etc/apparmor.d/local/usr.lib.libvirt.virt-aa-helper 2>/dev/null; then
+  cat >> /etc/apparmor.d/local/usr.lib.libvirt.virt-aa-helper <<'EOF'
+
+# VirtAgentOS disks and ISO images
+/var/lib/virtagentos/** rwk,
+/data/** rwk,
+EOF
+fi
+
+# Enable systemd service; works offline in a chroot as well.
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable virtagentd.service >/dev/null 2>&1 || true
+fi
+if [ ! -e /etc/systemd/system/multi-user.target.wants/virtagentd.service ] && [ -f /usr/lib/systemd/system/virtagentd.service ]; then
+  install -d -m 0755 /etc/systemd/system/multi-user.target.wants
+  ln -sf /usr/lib/systemd/system/virtagentd.service /etc/systemd/system/multi-user.target.wants/virtagentd.service
+fi
+
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+  apparmor_parser -r /etc/apparmor.d/usr.sbin.libvirtd 2>/dev/null || true
+  apparmor_parser -r /etc/apparmor.d/usr.lib.libvirt.virt-aa-helper 2>/dev/null || true
+fi
+exit 0

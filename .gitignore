@@ -1,0 +1,16 @@
+# Debian build output (large, reproducible)
+build/
+# Runtime data
+var/
+# Logs
+logs/
+# Local QEMU test disks
+artifacts/*.img
+# Go build cache / temporary
+backend/virtagent*
+*.test
+# Python / editor
+__pycache__/
+.DS_Store
+artifacts/
+vendor/

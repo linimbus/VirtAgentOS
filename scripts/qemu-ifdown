@@ -1,0 +1,8 @@
+#!/bin/sh
+# VirtAgentOS QEMU tap down helper.
+TAP="$1"
+if [ -z "$TAP" ]; then
+  exit 0
+fi
+ip link set dev "$TAP" nomaster 2>/dev/null || true
+ip link set dev "$TAP" down 2>/dev/null || true

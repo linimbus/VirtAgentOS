@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Serial QEMU verification for the Debian 13 (Trixie) VirtAgentOS live ISO.
+
+Checks BIOS and UEFI boot, Linux 6.12 kernel, systemd services, virtagentd API,
+libvirt, apt sources and the local VirtAgentOS apt repository.
+
+Usage: python3 scripts/debian-iso-test.py --iso artifacts/debian/virtagentos-debian-0.1.0-amd64.iso
+"""
+import argparse
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+
+OVMF_CANDIDATES = (
+    "/usr/share/ovmf/OVMF.fd",
+    "/usr/share/qemu/OVMF.fd",
+    "/usr/share/OVMF/OVMF_X64.fd",
+)
+
+
+class QemuSerial:
+    def __init__(self, iso, mode):
+        args = [
+            "qemu-system-x86_64", "-m", "2048", "-smp", "1",
+            "-accel", "tcg", "-cpu", "qemu64",
+            "-display", "none", "-no-reboot", "-monitor", "none",
+            "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0",
+            "-serial", "stdio",
+        ]
+        if mode == "uefi":
+            ovmf = next((p for p in OVMF_CANDIDATES if os.path.isfile(p)), "")
+            if not ovmf:
+                raise RuntimeError("OVMF firmware not found")
+            args += ["-bios", ovmf]
+        args += ["-cdrom", iso, "-boot", "d"]
+        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+        self.buf = b""
+
+    def _pump(self, timeout):
+        r, _, _ = select.select([self.p.stdout], [], [], timeout)
+        if not r:
+            return False
+        d = os.read(self.p.stdout.fileno(), 4096)
+        if not d:
+            return False
+        self.buf += d
+        return True
+
+    def wait_regex(self, pattern, timeout):
+        rx = re.compile(pattern)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if rx.search(self.buf):
+                return True
+            self._pump(0.5)
+        return False
+
+    def wait_count(self, sub, count, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.buf.count(sub) >= count:
+                return True
+            self._pump(0.5)
+        return False
+
+    def send(self, data):
+        self.p.stdin.write(data.encode() if isinstance(data, str) else data)
+        self.p.stdin.flush()
+
+    def login(self, timeout=300):
+        if not self.wait_regex(rb"login:", timeout):
+            raise TimeoutError("no login prompt")
+        self.send("root\n")
+        if not self.wait_regex(rb"Password:", 20):
+            raise TimeoutError("no password prompt")
+        self.send("virtagent\n")
+        if not self.wait_regex(rb"[#\$]\s*$", 30):
+            raise TimeoutError("root login failed")
+        self.buf = b""
+        self.send("stty -echo\n")
+        if not self.wait_regex(rb"[#\$]\s*$", 15):
+            time.sleep(0.5)
+        time.sleep(0.2)
+        self.buf = b""
+
+    def run(self, cmd, timeout=90):
+        marker = "DMRK%d" % int(time.time() * 1000000 % 1000000)
+        self.send("echo %s; %s; echo %s\n" % (marker, cmd, marker))
+        self.wait_count(marker.encode(), 2, timeout)
+        time.sleep(0.15)
+        out = self.buf.decode("utf-8", "replace").replace("\r", "")
+        # strip markers and prompt noise
+        parts = out.split(marker)
+        text = parts[1] if len(parts) >= 3 else out
+        self.buf = b""
+        return text
+
+    def close(self):
+        try:
+            self.p.terminate()
+            self.p.wait(timeout=5)
+        except Exception:
+            try:
+                self.p.kill()
+            except Exception:
+                pass
+
+
+class Checker:
+    def __init__(self):
+        self.p = 0
+        self.f = 0
+
+    def check(self, cond, name, detail=""):
+        if cond:
+            self.p += 1
+            print("PASS:", name)
+        else:
+            self.f += 1
+            print("FAIL:", name, ("- " + str(detail).strip()[:500]) if detail else "")
+        return bool(cond)
+
+    def finish(self):
+        print("DEBIAN-ISO-RESULT pass=%d fail=%d" % (self.p, self.f))
+        return 0 if self.f == 0 else 1
+
+
+def test_mode(iso, mode, ck, expect_version):
+    label = mode
+    q = None
+    try:
+        q = QemuSerial(iso, mode)
+        q.login(300)
+        ck.check(True, "%s: booted to login prompt" % label)
+        efi = q.run("test -d /sys/firmware/efi && echo UEFI_OK || echo BIOS_MODE")
+        if mode == "uefi":
+            ck.check("UEFI_OK" in efi, "%s: booted via UEFI firmware" % label, efi)
+        else:
+            ck.check("BIOS_MODE" in efi, "%s: booted via legacy BIOS" % label, efi)
+        rel = q.run("cat /etc/os-release")
+        ck.check('ID=debian' in rel and 'VERSION_ID="13"' in rel and 'trixie' in rel.lower(),
+                 "%s: Debian 13 (Trixie) userspace" % label, rel)
+        uname = q.run("uname -r")
+        ck.check(re.search(r"6\.12\.\d+.*amd64", uname) is not None,
+                 "%s: Linux 6.12 LTS amd64 kernel" % label, uname)
+        svc = q.run("systemctl is-active virtagentd libvirtd ssh systemd-networkd systemd-resolved")
+        lines = [x.strip() for x in svc.strip().splitlines() if x.strip()]
+        ck.check(lines == ["active"] * 5, "%s: systemd services active (virtagentd/libvirtd/ssh/networkd/resolved)" % label, svc)
+        failed = q.run("systemctl --no-pager --failed --plain", 30)
+        ck.check("0 loaded units listed" in failed, "%s: no failed systemd units" % label, failed)
+        health = q.run("curl -s http://127.0.0.1:8080/api/v1/health")
+        ck.check('"product":"VirtAgentOS"' in health and '"status":"ok"' in health and '"libvirtVersion"' in health,
+                 "%s: virtagentd health API reports ok + libvirt" % label, health)
+        pkg = q.run("dpkg-query -W -f='${Version}' virtagentos")
+        ck.check(pkg.strip() == expect_version, "%s: virtagentos .deb installed (%s)" % (label, expect_version), pkg)
+        upd = q.run("apt-get update 2>&1 | tail -4", 120)
+        ck.check("Reading package lists" in upd and "Failed to fetch" not in upd,
+                 "%s: apt-get update succeeds (Debian mirror + local repo)" % label, upd)
+        policy = q.run("apt-cache policy virtagentos")
+        ck.check("file:/opt/virtagentos/apt" in policy and ("Installed: %s" % expect_version) in policy
+                 and ("Candidate: %s" % expect_version) in policy,
+                 "%s: apt sees VirtAgentOS package + local apt repository" % label, policy)
+        reinst = q.run("DEBIAN_FRONTEND=noninteractive apt-get install --reinstall -y virtagentos 2>&1 | tail -4", 120)
+        ck.check("Setting up virtagentos" in reinst,
+                 "%s: apt-get install/reinstall virtagentos succeeds" % label, reinst)
+        cli = q.run("virtagent --server http://127.0.0.1:8080 login -u admin -p virtagent123 >/dev/null && virtagent --server http://127.0.0.1:8080 vm list")
+        ck.check("暂无虚拟机" in cli or "NAME" in cli or '"vms"' in cli,
+                 "%s: CLI login and vm list work" % label, cli)
+        tools = q.run("test -d /data && echo DATA_OK; test -x /usr/sbin/virtagent-install && virtagent-install --help | grep -q 'root-fs' && echo INSTALLER_OK; for t in sfdisk parted sgdisk gdisk fdisk mkfs.ext4 mkfs.xfs mkfs.btrfs mkfs.vfat lsblk blkid wipefs grub-install; do command -v $t >/dev/null 2>&1 || echo MISSING:$t; done; echo TOOLS_DONE", 60)
+        ck.check("DATA_OK" in tools and "INSTALLER_OK" in tools and "MISSING:" not in tools and "TOOLS_DONE" in tools,
+                 "%s: /data, custom installer and disk/filesystem tools present" % label, tools)
+        files = q.run(
+            "echo filemgr-ok > /tmp/va-f.txt; "
+            "curl -s -c /tmp/va.cookie -X POST http://127.0.0.1:8080/api/v1/auth/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"virtagent123\"}' >/dev/null; "
+            "curl -s -b /tmp/va.cookie -F 'file=@/tmp/va-f.txt;filename=va-file-test.txt' 'http://127.0.0.1:8080/api/v1/files/upload?path=' >/dev/null; "
+            "curl -s -b /tmp/va.cookie 'http://127.0.0.1:8080/api/v1/files/download?path=va-file-test.txt' | grep -q 'filemgr-ok' && echo DL_OK; "
+            "curl -s -b /tmp/va.cookie 'http://127.0.0.1:8080/api/v1/files?path=..%2Fetc' -o /dev/null -w 'TRAV=%{http_code}\\n'; "
+            "curl -s -b /tmp/va.cookie -X DELETE 'http://127.0.0.1:8080/api/v1/files?path=va-file-test.txt' >/dev/null; "
+            "curl -s -b /tmp/va.cookie 'http://127.0.0.1:8080/api/v1/files?path=' | grep -q 'va-file-test.txt' || echo CLEAN_OK",
+            60)
+        ck.check("DL_OK" in files and "TRAV=400" in files and "CLEAN_OK" in files,
+                 "%s: Web file manager upload/download/traversal protection works in live system" % label, files)
+    except Exception as e:
+        ck.check(False, "%s: exception: %s" % (label, str(e).splitlines()[0]))
+    finally:
+        if q:
+            q.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--iso", default=os.path.join(os.path.dirname(__file__), "..", "artifacts", "debian", "virtagentos-debian-0.1.0-amd64.iso"))
+    ap.add_argument("--version", default=os.path.join(os.path.dirname(__file__), "..", "VERSION"))
+    ap.add_argument("--skip-bios", action="store_true")
+    ap.add_argument("--skip-uefi", action="store_true")
+    args = ap.parse_args()
+    iso = os.path.abspath(args.iso)
+    if not os.path.isfile(iso):
+        print("ISO not found:", iso)
+        return 2
+    expect_version = open(args.version, encoding="utf-8").read().strip() if os.path.isfile(args.version) else "0.1.0"
+    ck = Checker()
+    if not args.skip_bios:
+        test_mode(iso, "bios", ck, expect_version)
+    if not args.skip_uefi:
+        test_mode(iso, "uefi", ck, expect_version)
+    return ck.finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

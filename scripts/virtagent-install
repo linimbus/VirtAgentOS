@@ -1,0 +1,1142 @@
+#!/bin/sh
+# VirtAgentOS installer: install the live system to a target disk with optional
+# custom partition layout, separate /data data partition and filesystem formats.
+#
+# Supported filesystems: root ext4/xfs/btrfs; data ext4/xfs/btrfs/vfat.
+# Supported boot (Debian 13): BIOS (MBR/GPT, GRUB) and UEFI (GPT ESP + GRUB).
+#
+# Non-interactive example:
+#   virtagent-install --yes --disk /dev/vda --boot uefi --layout gpt \
+#     --root-size 4G --root-fs ext4 --data-size rest --data-fs xfs
+# Existing partitions (created with parted/sfdisk/fdisk/gdisk) can be reused:
+#   virtagent-install --yes --disk /dev/vda --boot bios --layout mbr \
+#     --existing-root /dev/vda1 --existing-data /dev/vda2 --root-fs ext4 --data-fs xfs
+set -u
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+export PATH
+
+TARGET_MNT="/mnt/target"
+DATA_MNT="$TARGET_MNT/data"
+EFI_MNT="$TARGET_MNT/boot/efi"
+LOG="/tmp/virtagent-install.log"
+: > "$LOG"
+NET_ARGS_FILE="/tmp/virtagent-net-args.$$"
+NET_STAGE="/tmp/virtagent-net-stage.$$"
+: > "$NET_ARGS_FILE"
+NET_CONFIGURED=0
+
+DISK=""
+BOOT="auto"
+LAYOUT="auto"
+ROOT_SIZE=""
+ROOT_FS="ext4"
+ROOT_FS_SET=0
+DATA_SIZE=""
+DATA_FS=""
+SWAP_SIZE=""
+EFI_SIZE="64M"
+HOSTNAME_ARG=""
+YES=0
+LEGACY=0
+OPT_COUNT=0
+EXISTING_ROOT=""
+EXISTING_DATA=""
+EXISTING_EFI=""
+EXISTING_SWAP=""
+CONFIRMED=0
+ROOT_PART=""
+DATA_PART=""
+EFI_PART=""
+SWAP_PART=""
+ROOT_UUID=""
+DATA_UUID=""
+EFI_UUID=""
+SWAP_UUID=""
+DATA_MOUNTED=0
+EFI_MOUNTED=0
+CHROOT_MOUNTED=0
+
+usage() {
+	cat <<'EOF'
+VirtAgentOS 安装程序
+
+用法:
+  virtagent-install [选项]
+  virtagent-install <磁盘设备>                    兼容旧用法（提示 yes 后按默认布局安装）
+
+选项:
+  --disk DEV              目标磁盘，例如 /dev/vda、/dev/sda、/dev/nvme0n1
+  --boot bios|uefi        引导模式（默认自动检测 UEFI/BIOS）
+  --layout mbr|gpt        分区表（UEFI 必须为 gpt；BIOS 默认 mbr）
+  --root-size SIZE        系统/根分区大小，如 4G、512M；all/rest 表示占用剩余空间
+  --root-fs FS            根分区文件系统: ext4（默认）、xfs、btrfs
+  --data-size SIZE        独立 /data 数据分区大小；rest/all 表示占用剩余空间
+  --data-fs FS            数据分区文件系统: ext4（默认）、xfs、btrfs、vfat
+  --swap-size SIZE        可选 swap 分区大小，如 1G
+  --efi-size SIZE         UEFI ESP 分区大小（默认 64M）
+  --hostname NAME         安装后写入 /etc/hostname
+  --net SPEC              配置网卡（可重复）；SPEC 格式:
+                            <网卡>:dhcp
+                            <网卡>:none
+                            <网卡>:static,<IP/CIDR>[,<网关>[,<DNS1;DNS2>]]
+                          未显式指定的已检测网卡默认使用 DHCP；交互模式下逐网卡询问 DHCP 或静态 IP
+  --existing-root PART    使用已分区好的根分区（跳过自动分区，仍会格式化）
+  --existing-data PART    使用已分区好的数据分区
+  --existing-efi PART     使用已分区好的 EFI 系统分区（UEFI 必需）
+  --existing-swap PART    使用已分区好的 swap 分区
+  --yes                   非交互确认并执行（不出现提示）
+  -h, --help              显示本帮助
+
+说明:
+  * 系统与 /data 可安装到不同分区，数据分区可按需选择 ext4/xfs/btrfs/vfat。
+  * 安装前可在 Live 环境中使用 parted、sfdisk、fdisk、gdisk/sgdisk、lsblk、
+    blkid、wipefs、mkfs.ext4/xfs/btrfs/vfat 等磁盘管理工具手工分区，再配合
+    --existing-root/--existing-data/--existing-efi 安装。
+  * 多网卡安装：交互模式会逐网卡询问“DHCP 或静态 IP”（可设 IP/CIDR、网关、DNS）；
+    非交互模式用 --net 指定，未指定网卡默认 DHCP；配置写入 Debian
+    systemd-networkd 的每网卡 .network 文件。
+  * 旧的 `virtagent-install /dev/vda` 用法保持可用：输入 yes 后按默认单分区
+    ext4（自动 BIOS/UEFI）安装。
+EOF
+}
+
+die() {
+	echo "错误: $*" >&2
+	[ -s "$LOG" ] && tail -20 "$LOG" >&2
+	exit 1
+}
+
+info() { echo "$*"; }
+
+ask() {
+	# ask <prompt> <default>; prints answer to stdout
+	_prompt="$1"
+	_def="$2"
+	printf '%s' "$_prompt" >&2
+	if ! IFS= read -r _ans; then
+		_ans=""
+	fi
+	if [ -z "$_ans" ]; then
+		_ans="$_def"
+	fi
+	printf '%s' "$_ans"
+}
+
+need_cmd() {
+	command -v "$1" >/dev/null 2>&1 || die "缺少必要命令: $1"
+}
+
+is_uint() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
+# parse_size_mib SIZE -> MiB (integer). Returns "rest" for all/rest/max.
+parse_size_mib() {
+	_s=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d ' ')
+	case "$_s" in
+		'' ) echo "0"; return 0;;
+		all|rest|max) echo "rest"; return 0;;
+		*t) _n=${_s%t}; _n=$(printf '%s' "$_n" | sed 's/\.[0-9]*$//'); is_uint "$_n" || return 1; echo $((_n * 1024 * 1024));;
+		*g) _n=${_s%g}; _n=$(printf '%s' "$_n" | sed 's/\.[0-9]*$//'); is_uint "$_n" || return 1; echo $((_n * 1024));;
+		*m) _n=${_s%m}; _n=$(printf '%s' "$_n" | sed 's/\.[0-9]*$//'); is_uint "$_n" || return 1; echo "$_n";;
+		*k) _n=${_s%k}; _n=$(printf '%s' "$_n" | sed 's/\.[0-9]*$//'); is_uint "$_n" || return 1; echo $(( (_n + 1023) / 1024 ));;
+		*) is_uint "$_s" || return 1; echo "$_s";;
+	esac
+}
+
+fs_tool() {
+	case "$1" in
+		ext4|ext3|ext2) echo "mkfs.ext4" ;;
+		xfs) echo "mkfs.xfs" ;;
+		btrfs) echo "mkfs.btrfs" ;;
+		vfat|fat|fat32) echo "mkfs.vfat" ;;
+		*) echo "" ;;
+	esac
+}
+
+norm_fs() {
+	case "$1" in
+		ext4|xfs|btrfs|vfat) echo "$1" ;;
+		fat|fat32) echo "vfat" ;;
+		"") echo "" ;;
+		*) return 1 ;;
+	esac
+}
+
+# ---------- network configuration helpers (multi-NIC DHCP/static) ----------
+valid_ipv4() {
+	case "$1" in ''|*[!0-9.]*) return 1;; esac
+	_old_ifs="$IFS"
+	IFS=.
+	# shellcheck disable=SC2086
+	set -- $1
+	IFS="$_old_ifs"
+	[ "$#" -eq 4 ] || return 1
+	for _o in "$@"; do
+		case "$_o" in
+			''|0[0-9]*) return 1;;
+		esac
+		is_uint "$_o" || return 1
+		[ "$_o" -le 255 ] || return 1
+	done
+	return 0
+}
+
+valid_cidr() {
+	case "$1" in
+		*/*) _ip="${1%/*}"; _pfx="${1#*/}" ;;
+		*) return 1 ;;
+	esac
+	valid_ipv4 "$_ip" || return 1
+	is_uint "$_pfx" || return 1
+	[ "$_pfx" -ge 1 ] && [ "$_pfx" -le 32 ]
+}
+
+cidr_netmask() {
+	_pfx="${1#*/}"
+	case "$_pfx" in
+		1) echo "128.0.0.0" ;; 2) echo "192.0.0.0" ;; 3) echo "224.0.0.0" ;; 4) echo "240.0.0.0" ;;
+		5) echo "248.0.0.0" ;; 6) echo "252.0.0.0" ;; 7) echo "254.0.0.0" ;; 8) echo "255.0.0.0" ;;
+		9) echo "255.128.0.0" ;; 10) echo "255.192.0.0" ;; 11) echo "255.224.0.0" ;; 12) echo "255.240.0.0" ;;
+		13) echo "255.248.0.0" ;; 14) echo "255.252.0.0" ;; 15) echo "255.254.0.0" ;; 16) echo "255.255.0.0" ;;
+		17) echo "255.255.128.0" ;; 18) echo "255.255.192.0" ;; 19) echo "255.255.224.0" ;; 20) echo "255.255.240.0" ;;
+		21) echo "255.255.248.0" ;; 22) echo "255.255.252.0" ;; 23) echo "255.255.254.0" ;; 24) echo "255.255.255.0" ;;
+		25) echo "255.255.255.128" ;; 26) echo "255.255.255.192" ;; 27) echo "255.255.255.224" ;; 28) echo "255.255.255.240" ;;
+		29) echo "255.255.255.248" ;; 30) echo "255.255.255.252" ;; 31) echo "255.255.255.254" ;; 32) echo "255.255.255.255" ;;
+		*) echo "" ;;
+	esac
+}
+
+detect_nics() {
+	for _np in /sys/class/net/*; do
+		[ -e "$_np" ] || continue
+		_nn="${_np##*/}"
+		case "$_nn" in
+			lo|tap*|veth*|virbr*|docker*|br-*|va-*|dummy*|tun*|wg*|sit*|ip6tnl*|vnet*) continue ;;
+		esac
+		_nt="0"
+		[ -r "$_np/type" ] && _nt="$(cat "$_np/type" 2>/dev/null || echo 0)"
+		# 1 = Ethernet (includes virtio/e1000/wireless); skip loopback/bridges/tunnels.
+		[ "$_nt" = "1" ] || continue
+		echo "$_nn"
+	done
+}
+
+write_net_cfg() {
+	_cfg_iface="$1"
+	mkdir -p "$NET_STAGE"
+	cat > "$NET_STAGE/$_cfg_iface" <<EOF
+mode=$2
+address=$3
+gateway=$4
+dns=$5
+EOF
+}
+
+parse_net_spec() {
+	_spec="$1"
+	case "$_spec" in
+		*:*) ;;
+		*) die "无效 --net 配置: $_spec（应形如 eth0:dhcp 或 eth1:static,192.168.1.50/24,192.168.1.1,223.5.5.5）" ;;
+	esac
+	_s_iface="${_spec%%:*}"
+	_s_rest="${_spec#*:}"
+	case "$_s_iface" in
+		''|*[!A-Za-z0-9_.-]*) die "无效网卡名称: $_s_iface" ;;
+	esac
+	case "$_s_rest" in
+		dhcp|DHCP)
+			write_net_cfg "$_s_iface" dhcp "" "" ""
+			;;
+		none|off|NONE|OFF)
+			write_net_cfg "$_s_iface" none "" "" ""
+			;;
+		static,*|STATIC,*)
+			_s_body="${_s_rest#*,}"
+			set -f
+			_old_ifs="$IFS"; IFS=,
+			# shellcheck disable=SC2086
+			set -- $_s_body
+			IFS="$_old_ifs"; set +f
+			_s_addr="${1:-}"; _s_gw="${2:-}"; _s_dns_raw="${3:-}"
+			valid_cidr "$_s_addr" || die "无效静态 IP/CIDR: $_s_addr（示例 192.168.1.50/24）"
+			if [ -n "$_s_gw" ]; then
+				valid_ipv4 "$_s_gw" || die "无效网关地址: $_s_gw"
+			fi
+			_s_dns=""
+			if [ -n "$_s_dns_raw" ]; then
+				set -f
+				_old_ifs="$IFS"; IFS=';'
+				# shellcheck disable=SC2086
+				set -- $_s_dns_raw
+				IFS="$_old_ifs"; set +f
+				for _d in "$@"; do
+					valid_ipv4 "$_d" || die "无效 DNS 地址: $_d"
+					_s_dns="${_s_dns}${_s_dns:+ }$_d"
+				done
+			fi
+			write_net_cfg "$_s_iface" static "$_s_addr" "$_s_gw" "$_s_dns"
+			;;
+		*)
+			die "无效 --net 配置: $_spec（支持 iface:dhcp、iface:none、iface:static,IP/CIDR[,网关[,DNS1;DNS2]]）"
+			;;
+	esac
+}
+
+cfg_get() {
+	# cfg_get <file> <key>
+	sed -n "s/^$2=//p" "$1" | head -n 1
+}
+
+print_net_summary() {
+	if [ "$NET_CONFIGURED" -gt 0 ]; then
+		info "  网络配置:"
+		for _sf in "$NET_STAGE"/*; do
+			[ -f "$_sf" ] || continue
+			_si="${_sf##*/}"
+			_sm="$(cfg_get "$_sf" mode)"
+			_sa="$(cfg_get "$_sf" address)"
+			_sg="$(cfg_get "$_sf" gateway)"
+			_sd="$(cfg_get "$_sf" dns)"
+			case "$_sm" in
+				dhcp) info "    $_si: DHCP 自动获取" ;;
+				static) info "    $_si: 静态 $_sa${_sg:+ 网关 $_sg}${_sd:+ DNS $_sd}" ;;
+				none) info "    $_si: 不配置" ;;
+			esac
+		done
+	else
+		info "  网络配置: 未检测到网卡，保留默认配置"
+	fi
+}
+
+setup_network_plan() {
+	# Apply explicit --net specifications first.
+	if [ -s "$NET_ARGS_FILE" ]; then
+		while IFS= read -r _line || [ -n "$_line" ]; do
+			[ -n "$_line" ] || continue
+			parse_net_spec "$_line"
+		done < "$NET_ARGS_FILE"
+	fi
+	_nics="$(detect_nics | tr '\n' ' ')"
+	# Interactive wizard: ask per detected NIC (unless already configured by --net).
+	if [ "$YES" = "0" ] && [ "$QUICK" = "0" ] && [ -t 0 ]; then
+		for _wi in $_nics; do
+			[ -f "$NET_STAGE/$_wi" ] && continue
+			echo "检测到网卡 $_wi" >&2
+			_use_dhcp="$(ask "  网卡 $_wi 使用 DHCP 自动获取 IP? [Y/n]: " "y")"
+			case "$_use_dhcp" in
+				n|N|no|NO)
+					_wa=""
+					while [ -z "$_wa" ]; do
+						_wa="$(ask "  静态 IP/CIDR（如 192.168.1.50/24）: " "")"
+						if ! valid_cidr "$_wa"; then
+							echo "  地址格式无效，请输入 IPv4/CIDR（如 192.168.1.50/24）" >&2
+							_wa=""
+							[ -t 0 ] || break
+						fi
+					done
+					if [ -z "$_wa" ]; then
+						write_net_cfg "$_wi" dhcp "" "" ""
+						continue
+					fi
+					_wg="$(ask "  网关（可留空）: " "")"
+					if [ -n "$_wg" ] && ! valid_ipv4 "$_wg"; then
+						echo "  网关地址无效，已忽略" >&2
+						_wg=""
+					fi
+					_wd_in="$(ask "  DNS（可留空，多个用空格或分号分隔）: " "")"
+					_wd=""
+					if [ -n "$_wd_in" ]; then
+						for _x in $(printf '%s' "$_wd_in" | tr ';,' '  '); do
+							if valid_ipv4 "$_x"; then
+								_wd="${_wd}${_wd:+ }$_x"
+							else
+								echo "  DNS 无效已忽略: $_x" >&2
+							fi
+						done
+					fi
+					write_net_cfg "$_wi" static "$_wa" "$_wg" "$_wd"
+					;;
+				*)
+					write_net_cfg "$_wi" dhcp "" "" ""
+					;;
+			esac
+		done
+	fi
+	# Default remaining detected NICs to DHCP (including non-interactive mode).
+	for _di in $_nics; do
+		[ -f "$NET_STAGE/$_di" ] || write_net_cfg "$_di" dhcp "" "" ""
+	done
+	NET_CONFIGURED=0
+	for _cf in "$NET_STAGE"/*; do
+		[ -f "$_cf" ] && NET_CONFIGURED=$((NET_CONFIGURED + 1))
+	done
+}
+
+apply_network_config() {
+	[ "$NET_CONFIGURED" -gt 0 ] || return 0
+	if [ -f "$TARGET_MNT/etc/debian_version" ]; then
+		_ndir="$TARGET_MNT/etc/systemd/network"
+		mkdir -p "$_ndir"
+		rm -f "$_ndir/20-wired.network"
+		for _nf in "$NET_STAGE"/*; do
+			[ -f "$_nf" ] || continue
+			_ni="${_nf##*/}"
+			_nm="$(cfg_get "$_nf" mode)"
+			_na="$(cfg_get "$_nf" address)"
+			_ng="$(cfg_get "$_nf" gateway)"
+			_nd="$(cfg_get "$_nf" dns)"
+			_nout="$_ndir/10-$_ni.network"
+			if [ "$_nm" = "none" ]; then
+				rm -f "$_nout"
+				continue
+			fi
+			{
+				echo "[Match]"
+				echo "Name=$_ni"
+				echo
+				echo "[Network]"
+				case "$_nm" in
+					dhcp) echo "DHCP=yes" ;;
+					static)
+						echo "Address=$_na"
+						[ -n "$_ng" ] && echo "Gateway=$_ng"
+						[ -n "$_nd" ] && echo "DNS=$_nd"
+						;;
+				esac
+			} > "$_nout"
+		done
+		info "网络配置已写入 systemd-networkd ($_ndir)"
+	else
+		_intf="$TARGET_MNT/etc/network/interfaces"
+		mkdir -p "$TARGET_MNT/etc/network"
+		_static_dns=""
+		{
+			echo "# interface file generated by virtagent-install"
+			echo
+			echo "auto lo"
+			echo "iface lo inet loopback"
+			for _nf in "$NET_STAGE"/*; do
+				[ -f "$_nf" ] || continue
+				_ni="${_nf##*/}"
+				_nm="$(cfg_get "$_nf" mode)"
+				_na="$(cfg_get "$_nf" address)"
+				_ng="$(cfg_get "$_nf" gateway)"
+				_nd="$(cfg_get "$_nf" dns)"
+				[ "$_nm" = "none" ] && continue
+				echo
+				echo "auto $_ni"
+				case "$_nm" in
+					dhcp)
+						echo "iface $_ni inet dhcp"
+						[ -f "$TARGET_MNT/etc/network/nfs_check" ] && echo "  pre-up /etc/network/nfs_check"
+						echo "  wait-delay 15"
+						echo "  hostname \$(hostname)"
+						;;
+					static)
+						_nip="${_na%/*}"
+						_mask="$(cidr_netmask "$_na")"
+						echo "iface $_ni inet static"
+						echo "  address $_nip"
+						echo "  netmask $_mask"
+						[ -n "$_ng" ] && echo "  gateway $_ng"
+						[ -f "$TARGET_MNT/etc/network/nfs_check" ] && echo "  pre-up /etc/network/nfs_check"
+						echo "  wait-delay 15"
+						[ -n "$_nd" ] && _static_dns="$_static_dns $_nd"
+						;;
+				esac
+			done
+		} > "$_intf"
+		if [ -n "$_static_dns" ]; then
+			rm -f "$TARGET_MNT/etc/resolv.conf"
+			{
+				printf '%s\n' "$_static_dns" | while IFS= read -r _dl; do
+					for _da in $_dl; do echo "nameserver $_da"; done
+				done
+			} > "$TARGET_MNT/etc/resolv.conf"
+			chmod 0644 "$TARGET_MNT/etc/resolv.conf"
+		fi
+		info "网络配置已写入 /etc/network/interfaces"
+	fi
+}
+
+# ---------- argument parsing ----------
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--disk) [ $# -ge 2 ] || die "--disk 需要参数"; DISK="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--disk=*) DISK="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--boot) [ $# -ge 2 ] || die "--boot 需要参数"; BOOT="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--boot=*) BOOT="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--layout) [ $# -ge 2 ] || die "--layout 需要参数"; LAYOUT="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--layout=*) LAYOUT="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--root-size) [ $# -ge 2 ] || die "--root-size 需要参数"; ROOT_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--root-size=*) ROOT_SIZE="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--root-fs) [ $# -ge 2 ] || die "--root-fs 需要参数"; ROOT_FS="$2"; ROOT_FS_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--root-fs=*) ROOT_FS="${1#*=}"; ROOT_FS_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--data-size) [ $# -ge 2 ] || die "--data-size 需要参数"; DATA_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--data-size=*) DATA_SIZE="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--data-fs) [ $# -ge 2 ] || die "--data-fs 需要参数"; DATA_FS="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--data-fs=*) DATA_FS="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--swap-size) [ $# -ge 2 ] || die "--swap-size 需要参数"; SWAP_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--swap-size=*) SWAP_SIZE="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--efi-size) [ $# -ge 2 ] || die "--efi-size 需要参数"; EFI_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--efi-size=*) EFI_SIZE="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--hostname) [ $# -ge 2 ] || die "--hostname 需要参数"; HOSTNAME_ARG="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--hostname=*) HOSTNAME_ARG="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--net) [ $# -ge 2 ] || die "--net 需要参数"; printf '%s\n' "$2" >> "$NET_ARGS_FILE"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--net=*) printf '%s\n' "${1#*=}" >> "$NET_ARGS_FILE"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--existing-root) [ $# -ge 2 ] || die "--existing-root 需要参数"; EXISTING_ROOT="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--existing-root=*) EXISTING_ROOT="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--existing-data) [ $# -ge 2 ] || die "--existing-data 需要参数"; EXISTING_DATA="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--existing-data=*) EXISTING_DATA="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--existing-efi) [ $# -ge 2 ] || die "--existing-efi 需要参数"; EXISTING_EFI="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--existing-efi=*) EXISTING_EFI="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--existing-swap) [ $# -ge 2 ] || die "--existing-swap 需要参数"; EXISTING_SWAP="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--existing-swap=*) EXISTING_SWAP="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--yes|-y) YES=1; shift;;
+		-h|--help) usage; exit 0;;
+		--) shift; if [ $# -gt 0 ] && [ -z "$DISK" ]; then DISK="$1"; shift; fi;;
+		-*) die "未知参数: $1（使用 --help 查看帮助）";;
+		*) if [ -z "$DISK" ]; then DISK="$1"; shift; else die "多余参数: $1"; fi;;
+	esac
+done
+
+if [ "$OPT_COUNT" = "0" ] && [ -n "$DISK" ]; then
+	LEGACY=1
+fi
+
+# ---------- basic validation ----------
+need_cmd blkid
+need_cmd sfdisk
+need_cmd blockdev
+need_cmd mount
+need_cmd umount
+need_cmd tar
+need_cmd mkdir
+need_cmd cp
+need_cmd dd
+need_cmd basename
+need_cmd sed
+
+if [ -z "$DISK" ]; then
+	if [ "$YES" = "1" ]; then
+		die "必须通过 --disk 指定目标磁盘"
+	fi
+	echo "可用块设备:" >&2
+	if command -v lsblk >/dev/null 2>&1; then
+		lsblk -d -o NAME,SIZE,TYPE,MODEL 2>/dev/null >&2 || true
+	else
+		cat /proc/partitions >&2
+	fi
+	DISK="$(ask "请输入目标磁盘设备 (例如 /dev/vda): " "")"
+	[ -n "$DISK" ] || die "未指定目标磁盘"
+fi
+
+case "$DISK" in
+	/dev/*) ;;
+	*) die "目标磁盘必须是 /dev/... 块设备路径: $DISK" ;;
+esac
+[ -b "$DISK" ] || die "目标磁盘不存在或不是块设备: $DISK"
+if command -v lsblk >/dev/null 2>&1; then
+	_dtype="$(lsblk -dn -o TYPE "$DISK" 2>/dev/null | tr -d ' ' | head -1)"
+	case "$_dtype" in
+		""|disk|loop|rom) ;;
+		*) die "$DISK 不是整块磁盘（类型: $_dtype），请指定磁盘设备而不是分区" ;;
+	esac
+fi
+
+# Legacy mode on a pipe (e.g. `echo yes | virtagent-install /dev/vda`) keeps the
+# original confirmation-only flow with safe single-partition defaults.
+QUICK=0
+if [ "$LEGACY" = "1" ] && [ "$YES" = "0" ] && [ ! -t 0 ]; then
+	QUICK=1
+fi
+
+# Auto-detect boot mode.
+if [ "$BOOT" = "auto" ]; then
+	if [ -d /sys/firmware/efi ]; then BOOT="uefi"; else BOOT="bios"; fi
+fi
+case "$BOOT" in bios|uefi) ;; *) die "无效引导模式: $BOOT（可选 bios/uefi）";; esac
+if [ "$LAYOUT" = "auto" ]; then
+	if [ "$BOOT" = "uefi" ]; then LAYOUT="gpt"; else LAYOUT="mbr"; fi
+fi
+case "$LAYOUT" in mbr|gpt) ;; *) die "无效分区表: $LAYOUT（可选 mbr/gpt）";; esac
+if [ "$BOOT" = "uefi" ] && [ "$LAYOUT" != "gpt" ]; then
+	die "UEFI 引导要求 GPT 分区表（--layout gpt）"
+fi
+
+# Existing partition mode?
+EXISTING_MODE=0
+if [ -n "$EXISTING_ROOT" ]; then
+	EXISTING_MODE=1
+	[ -b "$EXISTING_ROOT" ] || die "根分区不存在: $EXISTING_ROOT"
+fi
+if [ -n "$EXISTING_DATA" ] || [ -n "$EXISTING_EFI" ] || [ -n "$EXISTING_SWAP" ]; then
+	[ "$EXISTING_MODE" = "1" ] || die "使用 --existing-data/--existing-efi/--existing-swap 时必须同时指定 --existing-root"
+fi
+
+# Normalise filesystem names and validate tools before touching any disk.
+ROOT_FS="$(norm_fs "$ROOT_FS")" || die "不支持的根分区文件系统: $ROOT_FS（可选 ext4/xfs/btrfs）"
+case "$ROOT_FS" in ext4|xfs|btrfs) ;; *) die "根分区不支持文件系统: $ROOT_FS（可选 ext4/xfs/btrfs）";; esac
+if [ -n "$DATA_FS" ]; then
+	DATA_FS="$(norm_fs "$DATA_FS")" || die "不支持的数据分区文件系统: $DATA_FS（可选 ext4/xfs/btrfs/vfat）"
+fi
+if [ -n "$DATA_SIZE" ] && [ -z "$DATA_FS" ] && [ "$EXISTING_MODE" = "0" ]; then
+	DATA_FS="ext4"
+fi
+if [ -n "$EXISTING_DATA" ] && [ -z "$DATA_FS" ]; then
+	DATA_FS="ext4"
+fi
+if [ -n "$EXISTING_DATA" ] && [ ! -b "$EXISTING_DATA" ]; then
+	die "数据分区不存在: $EXISTING_DATA"
+fi
+if [ -n "$EXISTING_EFI" ] && [ ! -b "$EXISTING_EFI" ]; then
+	die "EFI 分区不存在: $EXISTING_EFI"
+fi
+if [ -n "$EXISTING_SWAP" ] && [ ! -b "$EXISTING_SWAP" ]; then
+	die "swap 分区不存在: $EXISTING_SWAP"
+fi
+if [ "$BOOT" = "uefi" ] && [ "$EXISTING_MODE" = "1" ] && [ -z "$EXISTING_EFI" ]; then
+	die "UEFI 模式使用已有分区时必须指定 --existing-efi"
+fi
+
+# Debian Live images ship GRUB install tools/modules; require them.
+if ! command -v grub-install >/dev/null 2>&1 && [ ! -x /usr/sbin/grub-install ] && [ ! -x /usr/bin/grub-install ]; then
+	die "缺少 grub-install，无法安装引导程序"
+fi
+
+ROOT_TOOL="$(fs_tool "$ROOT_FS")"
+need_cmd "$ROOT_TOOL"
+if [ -n "$DATA_FS" ]; then
+	DATA_TOOL="$(fs_tool "$DATA_FS")"
+	need_cmd "$DATA_TOOL"
+fi
+if [ -n "$SWAP_SIZE" ] || [ -n "$EXISTING_SWAP" ]; then
+	need_cmd mkswap
+fi
+
+# ---------- interactive wizard ----------
+if [ "$QUICK" = "0" ] && [ "$YES" = "0" ]; then
+	if [ "$LEGACY" = "1" ]; then
+		# Interactive invocation with positional disk: still offer wizard.
+		:
+	fi
+	if [ -t 0 ]; then
+		BOOT="$(ask "引导模式 bios/uefi (默认 $BOOT): " "$BOOT")"
+	fi
+	case "$BOOT" in bios|uefi) ;; *) die "无效引导模式: $BOOT";; esac
+	if [ "$BOOT" = "uefi" ]; then LAYOUT="gpt"; fi
+	if [ "$EXISTING_MODE" = "0" ]; then
+		if [ "$DATA_FS" = "" ] && [ -z "$DATA_SIZE" ]; then
+			_yn="$(ask "是否创建独立 /data 数据分区? [y/N]: " "n")"
+			case "$_yn" in y|Y|yes|YES) DATA_SIZE="rest"; DATA_FS="$(ask "数据分区文件系统 ext4/xfs/btrfs/vfat (默认 ext4): " "ext4")";; esac
+		fi
+		if [ "$ROOT_FS_SET" = "0" ]; then
+			ROOT_FS="$(ask "根分区文件系统 ext4/xfs/btrfs (默认 ext4): " "ext4")"
+		fi
+		if [ -z "$ROOT_SIZE" ]; then
+			if [ -n "$DATA_SIZE" ]; then
+				ROOT_SIZE="$(ask "根分区大小（如 4G，默认自动）: " "")"
+			else
+				ROOT_SIZE="$(ask "根分区大小（如 4G；留空/rest 使用剩余空间）: " "rest")"
+			fi
+		fi
+		if [ -n "$DATA_SIZE" ] && [ -z "$DATA_FS" ]; then
+			DATA_FS="$(ask "数据分区文件系统 ext4/xfs/btrfs/vfat (默认 ext4): " "ext4")"
+		fi
+		if [ -z "$SWAP_SIZE" ]; then
+			SWAP_SIZE="$(ask "SWAP 分区大小（可选，如 1G；留空不创建）: " "")"
+		fi
+	fi
+	ROOT_FS="$(norm_fs "$ROOT_FS")" || die "不支持的根分区文件系统: $ROOT_FS"
+	[ -n "$DATA_FS" ] && { DATA_FS="$(norm_fs "$DATA_FS")" || die "不支持的数据分区文件系统: $DATA_FS"; }
+fi
+
+# Re-validate filesystem tools after the interactive wizard.
+case "$ROOT_FS" in ext4|xfs|btrfs) ;; *) die "根分区不支持文件系统: $ROOT_FS（可选 ext4/xfs/btrfs）";; esac
+ROOT_TOOL="$(fs_tool "$ROOT_FS")"
+need_cmd "$ROOT_TOOL"
+if [ -n "$DATA_FS" ]; then
+	case "$DATA_FS" in ext4|xfs|btrfs|vfat) ;; *) die "不支持的数据分区文件系统: $DATA_FS";; esac
+	DATA_TOOL="$(fs_tool "$DATA_FS")"
+	need_cmd "$DATA_TOOL"
+fi
+if [ "$BOOT" = "uefi" ]; then
+	need_cmd mkfs.vfat
+fi
+
+# ---------- partition plan ----------
+USABLE_MIB=0
+TOTAL_MIB=0
+if [ "$EXISTING_MODE" = "0" ]; then
+	_disk_sectors="$(blockdev --getsz "$DISK" 2>/dev/null || true)"
+	is_uint "$_disk_sectors" || die "无法读取磁盘大小: $DISK"
+	TOTAL_MIB=$((_disk_sectors / 2048))
+	[ "$TOTAL_MIB" -ge 128 ] || die "磁盘过小（${TOTAL_MIB} MiB），至少需要 128 MiB"
+	USABLE_MIB=$((TOTAL_MIB - 2)) # 1 MiB 头部对齐 + 1 MiB 尾部保留
+	EFI_MIB=0
+	BIOSGRUB_MIB=0
+	if [ "$BOOT" = "uefi" ]; then
+		EFI_MIB="$(parse_size_mib "$EFI_SIZE")" || die "无效 EFI 分区大小: $EFI_SIZE"
+		is_uint "$EFI_MIB" && [ "$EFI_MIB" -ge 33 ] || die "EFI 分区大小至少为 33M（推荐 64M）"
+	elif [ "$LAYOUT" = "gpt" ]; then
+		BIOSGRUB_MIB=2
+	fi
+	# Data requested if either size or filesystem was supplied.
+	DATA_REQ=0
+	if [ -n "$DATA_SIZE" ] || [ -n "$DATA_FS" ]; then DATA_REQ=1; fi
+	if [ "$DATA_REQ" = "1" ] && [ -z "$DATA_SIZE" ]; then DATA_SIZE="rest"; fi
+	if [ "$DATA_REQ" = "1" ] && [ -z "$DATA_FS" ]; then DATA_FS="ext4"; fi
+	if [ -z "$ROOT_SIZE" ]; then
+		if [ "$DATA_REQ" = "1" ]; then
+			if [ "$USABLE_MIB" -ge 8192 ]; then ROOT_SIZE="4G"; else ROOT_SIZE=$((USABLE_MIB / 2)); fi
+		else
+			ROOT_SIZE="rest"
+		fi
+	fi
+	ROOT_MIB_RAW="$ROOT_SIZE"
+	ROOT_MIB="$(parse_size_mib "$ROOT_SIZE")" || die "无效根分区大小: $ROOT_SIZE"
+	DATA_MIB="0"
+	if [ "$DATA_REQ" = "1" ]; then
+		DATA_MIB="$(parse_size_mib "$DATA_SIZE")" || die "无效数据分区大小: $DATA_SIZE"
+	fi
+	SWAP_MIB="0"
+	if [ -n "$SWAP_SIZE" ]; then
+		SWAP_MIB="$(parse_size_mib "$SWAP_SIZE")" || die "无效 swap 大小: $SWAP_SIZE"
+		[ "$SWAP_MIB" != "rest" ] || die "swap 分区不支持 rest/all，请指定具体大小"
+		[ "$SWAP_MIB" -gt 0 ] || die "无效 swap 大小: $SWAP_SIZE"
+	fi
+	REST_COUNT=0
+	[ "$ROOT_MIB" = "rest" ] && REST_COUNT=$((REST_COUNT+1))
+	[ "$DATA_MIB" = "rest" ] && REST_COUNT=$((REST_COUNT+1))
+	[ "$REST_COUNT" -le 1 ] || die "根分区与数据分区不能同时使用剩余空间，请为其中一个指定具体大小"
+	FIXED=0
+	[ "$ROOT_MIB" != "rest" ] && FIXED=$((FIXED + ROOT_MIB))
+	[ "$DATA_MIB" != "rest" ] && FIXED=$((FIXED + DATA_MIB))
+	FIXED=$((FIXED + EFI_MIB + BIOSGRUB_MIB + SWAP_MIB))
+	[ "$FIXED" -le "$USABLE_MIB" ] || die "分区总大小超过磁盘可用空间（可用 ${USABLE_MIB} MiB，已分配 ${FIXED} MiB）"
+	if [ "$ROOT_MIB" = "rest" ]; then
+		ROOT_MIB=$((USABLE_MIB - FIXED))
+		[ "$ROOT_MIB" -gt 0 ] || die "没有剩余空间分配给根分区"
+	fi
+	if [ "$DATA_MIB" = "rest" ]; then
+		DATA_MIB=$((USABLE_MIB - FIXED))
+		[ "$DATA_MIB" -gt 0 ] || die "没有剩余空间分配给 /data 数据分区"
+	fi
+	if [ "$ROOT_MIB" -lt 64 ]; then die "根分区至少需要 64 MiB"; fi
+	if [ "$DATA_REQ" = "1" ] && [ "$DATA_MIB" -lt 16 ]; then die "数据分区至少需要 16 MiB"; fi
+	USED=$((ROOT_MIB + DATA_MIB + EFI_MIB + BIOSGRUB_MIB + SWAP_MIB))
+	[ "$USED" -le "$USABLE_MIB" ] || die "分区布局超出磁盘容量"
+fi
+
+# Plan network configuration (DHCP/static per NIC) before confirmation.
+setup_network_plan
+
+# ---------- confirmation ----------
+if [ "$YES" = "0" ]; then
+	if [ "$EXISTING_MODE" = "0" ]; then
+		info "即将安装 VirtAgentOS 到 $DISK，该磁盘上的所有数据将被清空。"
+		info "  引导: $BOOT / $LAYOUT / GRUB"
+		info "  根分区: ${ROOT_MIB} MiB, $ROOT_FS, 挂载 /"
+		if [ "$DATA_REQ" = "1" ]; then info "  数据分区: ${DATA_MIB} MiB, $DATA_FS, 挂载 /data"; else info "  数据分区: 无（/data 位于根分区）"; fi
+		[ "$SWAP_MIB" -gt 0 ] && info "  swap: ${SWAP_MIB} MiB"
+		[ "$EFI_MIB" -gt 0 ] && info "  EFI 分区: ${EFI_MIB} MiB (vfat), 挂载 /boot/efi"
+		print_net_summary
+	else
+		info "即将使用已有分区安装 VirtAgentOS（分区将被格式化，原有数据将丢失）:"
+		info "  根分区: $EXISTING_ROOT ($ROOT_FS)"
+		[ -n "$EXISTING_DATA" ] && info "  数据分区: $EXISTING_DATA ($DATA_FS)"
+		[ -n "$EXISTING_EFI" ] && info "  EFI 分区: $EXISTING_EFI"
+		[ -n "$EXISTING_SWAP" ] && info "  swap 分区: $EXISTING_SWAP"
+		print_net_summary
+	fi
+	printf '输入 yes 继续: '
+	read -r _answer || _answer=""
+	if [ "$_answer" != "yes" ]; then
+		echo "已取消安装"
+		exit 0
+	fi
+fi
+
+# ---------- helpers for block devices / cleanup ----------
+part_dev() {
+	_dev="$1"; _n="$2"
+	if [ -b "${_dev}p${_n}" ]; then echo "${_dev}p${_n}"; else echo "${_dev}${_n}"; fi
+}
+
+wait_part() {
+	_dev="$1"; _n="$2"; _i=0
+	while [ "$_i" -lt 20 ]; do
+		_p="$(part_dev "$_dev" "$_n")"
+		if [ -b "$_p" ]; then echo "$_p"; return 0; fi
+		if command -v partprobe >/dev/null 2>&1; then partprobe "$_dev" 2>/dev/null || true; fi
+		sleep 0.5
+		_i=$((_i + 1))
+	done
+	return 1
+}
+
+unmount_disk() {
+	for _p in "$DISK"?* "${DISK}p"*; do
+		[ -b "$_p" ] || continue
+		umount "$_p" 2>/dev/null || true
+	done
+}
+
+cleanup() {
+	set +e
+	if [ "$CHROOT_MOUNTED" = "1" ]; then
+		umount "$TARGET_MNT/dev" 2>/dev/null
+		umount "$TARGET_MNT/proc" 2>/dev/null
+		umount "$TARGET_MNT/sys" 2>/dev/null
+		CHROOT_MOUNTED=0
+	fi
+	if [ "$EFI_MOUNTED" = "1" ]; then umount "$EFI_MNT" 2>/dev/null; EFI_MOUNTED=0; fi
+	if [ "$DATA_MOUNTED" = "1" ]; then umount "$DATA_MNT" 2>/dev/null; DATA_MOUNTED=0; fi
+	if mountpoint -q "$TARGET_MNT" 2>/dev/null || grep -q " $TARGET_MNT " /proc/mounts 2>/dev/null; then
+		umount "$TARGET_MNT" 2>/dev/null
+	fi
+	rm -rf "$NET_STAGE" "$NET_ARGS_FILE" 2>/dev/null
+}
+trap cleanup EXIT INT TERM
+
+# ---------- partitioning ----------
+if [ "$EXISTING_MODE" = "1" ]; then
+	ROOT_PART="$EXISTING_ROOT"
+	DATA_PART="$EXISTING_DATA"
+	EFI_PART="$EXISTING_EFI"
+	SWAP_PART="$EXISTING_SWAP"
+	info "[1/6] 使用已有分区（根: $ROOT_PART${DATA_PART:+，数据: $DATA_PART}${EFI_PART:+，EFI: $EFI_PART}）"
+else
+	info "[1/6] 创建分区表 ($LAYOUT, 引导: $BOOT)"
+	unmount_disk
+	if command -v swapoff >/dev/null 2>&1; then
+		for _p in "$DISK"?* "${DISK}p"*; do
+			[ -b "$_p" ] || continue
+			swapoff "$_p" 2>/dev/null || true
+		done
+	fi
+	if command -v wipefs >/dev/null 2>&1; then
+		wipefs -a "$DISK" >/dev/null 2>&1 || true
+	fi
+	SFSCRIPT="/tmp/virtagent-sfdisk.$$"
+	: > "$SFSCRIPT"
+	if [ "$LAYOUT" = "gpt" ]; then
+		echo "label: gpt" >> "$SFSCRIPT"
+		GPT_TYPE_LINUX="L"
+		GPT_TYPE_EFI="U"
+		GPT_TYPE_SWAP="S"
+		GPT_TYPE_BIOS="21686148-6449-6E6F-744E-656564454649"
+	else
+		echo "label: dos" >> "$SFSCRIPT"
+	fi
+	echo "unit: sectors" >> "$SFSCRIPT"
+	_cur=1 # MiB
+	_partno=0
+	add_part() {
+		_ptype="$1"; _psize="$2"; _pname="$3"; _pboot="${4:-}"
+		_partno=$((_partno + 1))
+		_start_s=$((_cur * 2048))
+		_size_s=$((_psize * 2048))
+		_line="start=${_start_s}, size=${_size_s}, type=${_ptype}"
+		[ "$_pboot" = "bootable" ] && _line="${_line}, bootable"
+		echo "$_line" >> "$SFSCRIPT"
+		eval "${_pname}_NUM=${_partno}"
+		_cur=$((_cur + _psize))
+	}
+	if [ "$BOOT" = "uefi" ]; then
+		add_part "$GPT_TYPE_EFI" "$EFI_MIB" EFI
+	fi
+	if [ "$BOOT" = "bios" ] && [ "$LAYOUT" = "gpt" ]; then
+		add_part "$GPT_TYPE_BIOS" "$BIOSGRUB_MIB" BIOSGRUB
+	fi
+	if [ "$BOOT" = "uefi" ] || [ "$LAYOUT" = "gpt" ]; then
+		add_part "$GPT_TYPE_LINUX" "$ROOT_MIB" ROOT
+		[ "$DATA_REQ" = "1" ] && add_part "$GPT_TYPE_LINUX" "$DATA_MIB" DATA
+		[ "$SWAP_MIB" -gt 0 ] && add_part "$GPT_TYPE_SWAP" "$SWAP_MIB" SWAP
+	else
+		add_part 83 "$ROOT_MIB" ROOT bootable
+		[ "$DATA_REQ" = "1" ] && add_part 83 "$DATA_MIB" DATA
+		[ "$SWAP_MIB" -gt 0 ] && add_part 82 "$SWAP_MIB" SWAP
+	fi
+	if ! sfdisk --force --unit S "$DISK" < "$SFSCRIPT" >> "$LOG" 2>&1; then
+		rm -f "$SFSCRIPT"
+		die "sfdisk 分区失败"
+	fi
+	rm -f "$SFSCRIPT"
+	sync
+	if command -v partprobe >/dev/null 2>&1; then partprobe "$DISK" 2>/dev/null || true; fi
+	if command -v udevadm >/dev/null 2>&1; then udevadm settle 2>/dev/null || true; fi
+	sleep 1
+	EFI_PART=""
+	[ "${EFI_NUM:-}" != "" ] && EFI_PART="$(wait_part "$DISK" "$EFI_NUM")" || true
+	[ "${EFI_NUM:-}" != "" ] && [ -z "$EFI_PART" ] && die "无法定位 EFI 分区"
+	ROOT_PART="$(wait_part "$DISK" "$ROOT_NUM")" || die "无法定位根分区"
+	DATA_PART=""
+	[ "${DATA_NUM:-}" != "" ] && DATA_PART="$(wait_part "$DISK" "$DATA_NUM")" || true
+	[ "${DATA_NUM:-}" != "" ] && [ -z "$DATA_PART" ] && die "无法定位数据分区"
+	SWAP_PART=""
+	[ "${SWAP_NUM:-}" != "" ] && SWAP_PART="$(wait_part "$DISK" "$SWAP_NUM")" || true
+	[ "${SWAP_NUM:-}" != "" ] && [ -z "$SWAP_PART" ] && die "无法定位 swap 分区"
+	info "  根分区: $ROOT_PART (${ROOT_MIB} MiB, $ROOT_FS)"
+	[ -n "$DATA_PART" ] && info "  数据分区: $DATA_PART (${DATA_MIB} MiB, $DATA_FS)"
+	[ -n "$EFI_PART" ] && info "  EFI 分区: $EFI_PART (${EFI_MIB} MiB, vfat)"
+	[ -n "$SWAP_PART" ] && info "  swap 分区: $SWAP_PART (${SWAP_MIB} MiB)"
+fi
+
+# ---------- formatting ----------
+info "[2/6] 格式化分区"
+for _p in "$ROOT_PART" "$DATA_PART" "$EFI_PART" "$SWAP_PART"; do
+	[ -n "$_p" ] || continue
+	[ -b "$_p" ] || die "分区设备不存在: $_p"
+	umount "$_p" 2>/dev/null || true
+done
+if command -v wipefs >/dev/null 2>&1; then
+	[ -n "$ROOT_PART" ] && wipefs -a "$ROOT_PART" >/dev/null 2>&1 || true
+	[ -n "$DATA_PART" ] && wipefs -a "$DATA_PART" >/dev/null 2>&1 || true
+	[ -n "$EFI_PART" ] && wipefs -a "$EFI_PART" >/dev/null 2>&1 || true
+	[ -n "$SWAP_PART" ] && wipefs -a "$SWAP_PART" >/dev/null 2>&1 || true
+fi
+
+format_fs() {
+	_fs="$1"; _dev="$2"; _label="$3"; _for_root="${4:-}"
+	case "$_fs" in
+		ext4)
+			mkfs.ext4 -F -L "$_label" "$_dev" >>"$LOG" 2>&1 || return 1
+			;;
+		xfs)
+			mkfs.xfs -f -L "$_label" "$_dev" >>"$LOG" 2>&1 || return 1
+			;;
+		btrfs)
+			mkfs.btrfs -f -L "$_label" "$_dev" >>"$LOG" 2>&1 || return 1
+			;;
+		vfat)
+			mkfs.vfat -F 32 -n "$_label" "$_dev" >>"$LOG" 2>&1 || return 1
+			;;
+		*) return 1;;
+	esac
+	return 0
+}
+
+format_fs "$ROOT_FS" "$ROOT_PART" "VA-ROOT" 1 || die "格式化根分区失败 ($ROOT_FS)"
+ROOT_UUID="$(blkid -s UUID -o value "$ROOT_PART" 2>/dev/null || true)"
+[ -n "$ROOT_UUID" ] || die "无法读取根分区 UUID"
+if [ -n "$DATA_PART" ]; then
+	format_fs "$DATA_FS" "$DATA_PART" "VA-DATA" 0 || die "格式化数据分区失败 ($DATA_FS)"
+	DATA_UUID="$(blkid -s UUID -o value "$DATA_PART" 2>/dev/null || true)"
+	[ -n "$DATA_UUID" ] || die "无法读取数据分区 UUID"
+fi
+if [ -n "$EFI_PART" ]; then
+	mkfs.vfat -F 32 -n "VIRTAGTOS" "$EFI_PART" >>"$LOG" 2>&1 || die "格式化 EFI 分区失败"
+	EFI_UUID="$(blkid -s UUID -o value "$EFI_PART" 2>/dev/null || true)"
+fi
+if [ -n "$SWAP_PART" ]; then
+	mkswap -L "VA-SWAP" "$SWAP_PART" >>"$LOG" 2>&1 || die "格式化 swap 分区失败"
+	SWAP_UUID="$(blkid -s UUID -o value "$SWAP_PART" 2>/dev/null || true)"
+fi
+
+# ---------- mount target filesystems ----------
+info "[3/6] 挂载目标分区"
+mkdir -p "$TARGET_MNT"
+mount "$ROOT_PART" "$TARGET_MNT" >>"$LOG" 2>&1 || die "挂载根分区失败"
+if [ -n "$DATA_PART" ]; then
+	mkdir -p "$DATA_MNT"
+	mount "$DATA_PART" "$DATA_MNT" >>"$LOG" 2>&1 || die "挂载数据分区失败"
+	DATA_MOUNTED=1
+else
+	mkdir -p "$DATA_MNT"
+fi
+if [ -n "$EFI_PART" ]; then
+	mkdir -p "$EFI_MNT"
+	mount "$EFI_PART" "$EFI_MNT" >>"$LOG" 2>&1 || die "挂载 EFI 分区失败"
+	EFI_MOUNTED=1
+fi
+
+# ---------- copy root filesystem ----------
+info "[4/6] 复制系统文件 (排除运行时目录)..."
+cd /
+tar -cf - \
+	--exclude=./proc --exclude=./sys --exclude=./dev --exclude=./run \
+	--exclude=./tmp --exclude=./mnt --exclude=./media --exclude=./lost+found \
+	--exclude=./data \
+	--exclude=./var/lib/virtagentos --exclude=./var/log/virtagentd.log \
+	--exclude=./var/run . 2>/dev/null | tar -xf - -C "$TARGET_MNT" || die "复制系统文件失败"
+mkdir -p "$TARGET_MNT/proc" "$TARGET_MNT/sys" "$TARGET_MNT/dev" "$TARGET_MNT/run" \
+	"$TARGET_MNT/tmp" "$TARGET_MNT/mnt" "$TARGET_MNT/media" "$TARGET_MNT/data" \
+	"$TARGET_MNT/boot/grub" \
+	"$TARGET_MNT/var/lib/virtagentos/vms" "$TARGET_MNT/var/lib/virtagentos/disks" \
+	"$TARGET_MNT/var/lib/virtagentos/images" "$TARGET_MNT/var/lib/virtagentos/tasks" \
+	"$TARGET_MNT/var/lib/virtagentos/tmp" "$TARGET_MNT/var/lib/virtagentos/tap-bridge" \
+	"$TARGET_MNT/var/lib/virtagentos/serial"
+chmod 1777 "$TARGET_MNT/tmp"
+
+# Data directory on root partition (when no separate data partition) must be writable.
+mkdir -p "$TARGET_MNT/data"
+if [ -n "$HOSTNAME_ARG" ]; then
+	printf '%s\n' "$HOSTNAME_ARG" > "$TARGET_MNT/etc/hostname"
+fi
+
+# ---------- fstab ----------
+FSTAB="$TARGET_MNT/etc/fstab"
+mkdir -p "$TARGET_MNT/etc"
+# Debian systemd mounts UUID fstab entries itself (systemd-fstab-generator).
+{
+	if [ "$ROOT_FS" = "ext4" ]; then
+		echo "UUID=$ROOT_UUID / ext4 defaults,noatime 0 1"
+	else
+		echo "UUID=$ROOT_UUID / $ROOT_FS defaults,noatime 0 0"
+	fi
+	if [ -n "$DATA_PART" ]; then
+		case "$DATA_FS" in
+			ext4) echo "UUID=$DATA_UUID /data ext4 defaults,noatime 0 2" ;;
+			xfs|btrfs) echo "UUID=$DATA_UUID /data $DATA_FS defaults,noatime 0 0" ;;
+			vfat) echo "UUID=$DATA_UUID /data vfat defaults,umask=0077 0 2" ;;
+		esac
+	fi
+	if [ -n "$EFI_PART" ]; then
+		echo "UUID=$EFI_UUID /boot/efi vfat umask=0077 0 1"
+	fi
+	if [ -n "$SWAP_PART" ]; then
+		echo "UUID=$SWAP_UUID none swap sw 0 0"
+	fi
+} > "$FSTAB"
+chmod 0644 "$FSTAB"
+
+# Preserve essential /var/run (and /var/lock) compatibility symlinks even though
+# runtime paths are excluded from the tar copy.
+if [ -d "$TARGET_MNT/var" ]; then
+	[ -e "$TARGET_MNT/var/run" ] || ln -sf ../run "$TARGET_MNT/var/run"
+	[ -e "$TARGET_MNT/var/lock" ] || ln -sf ../run/lock "$TARGET_MNT/var/lock"
+fi
+
+# ---------- per-NIC network configuration (DHCP/static) ----------
+apply_network_config
+
+# ---------- bootloader ----------
+info "[5/6] 安装引导程序"
+
+# Determine kernel/initrd paths inside the installed root.
+KERNEL_REL=""
+INITRD_REL=""
+for _k in "$TARGET_MNT"/boot/vmlinuz-*; do
+	[ -f "$_k" ] || continue
+	KERNEL_REL="/boot/$(basename "$_k")"
+	break
+done
+if [ -z "$KERNEL_REL" ]; then
+	for _k in /boot/vmlinuz /boot/bzImage; do
+		if [ -f "$TARGET_MNT$_k" ]; then KERNEL_REL="$_k"; break; fi
+	done
+fi
+for _i in "$TARGET_MNT"/boot/initrd.img-*; do
+	[ -f "$_i" ] || continue
+	INITRD_REL="/boot/$(basename "$_i")"
+	break
+done
+if [ -z "$INITRD_REL" ] && [ -f "$TARGET_MNT/boot/initrd" ]; then INITRD_REL="/boot/initrd"; fi
+[ -n "$KERNEL_REL" ] || die "在目标系统中未找到内核镜像 (/boot/vmlinuz 或 /boot/vmlinuz-*)"
+
+GRUB_ROOT_SPEC="UUID=$ROOT_UUID"
+
+write_grub_cfg() {
+	_cfg="$TARGET_MNT/boot/grub/grub.cfg"
+	mkdir -p "$TARGET_MNT/boot/grub"
+	{
+		echo "set timeout=3"
+		echo "set default=0"
+		echo "menuentry 'VirtAgentOS 0.1.0 (installed)' {"
+		echo "  search --no-floppy --fs-uuid --set=root $ROOT_UUID"
+		echo "  linux $KERNEL_REL root=$GRUB_ROOT_SPEC rootfstype=$ROOT_FS rootwait rw console=tty0 console=ttyS0,115200"
+		[ -n "$INITRD_REL" ] && echo "  initrd $INITRD_REL"
+		echo "}"
+		echo "menuentry 'VirtAgentOS 0.1.0 (installed, verbose)' {"
+		echo "  search --no-floppy --fs-uuid --set=root $ROOT_UUID"
+		echo "  linux $KERNEL_REL root=$GRUB_ROOT_SPEC rootfstype=$ROOT_FS rootwait rw console=tty0 console=ttyS0,115200 earlyprintk=serial,ttyS0,115200"
+		[ -n "$INITRD_REL" ] && echo "  initrd $INITRD_REL"
+		echo "}"
+	} > "$_cfg"
+	# Some removable UEFI GRUB images look for grub.cfg beside BOOTX64.EFI.
+	if [ "$EFI_MOUNTED" = "1" ]; then
+		mkdir -p "$EFI_MNT/EFI/BOOT"
+		cp -f "$_cfg" "$EFI_MNT/EFI/BOOT/grub.cfg"
+	fi
+}
+
+# Keep /etc/default/grub up to date for future kernel package updates.
+mkdir -p "$TARGET_MNT/etc/default"
+cat > "$TARGET_MNT/etc/default/grub" <<'EOF'
+GRUB_DEFAULT=0
+GRUB_TIMEOUT=3
+GRUB_DISTRIBUTOR="VirtAgentOS"
+GRUB_CMDLINE_LINUX_DEFAULT="quiet console=tty0 console=ttyS0,115200"
+GRUB_CMDLINE_LINUX=""
+GRUB_DISABLE_OS_PROBER=true
+GRUB_TERMINAL="console"
+EOF
+
+	# Bind-mount pseudo filesystems so grub-install/grub-probe work inside chroot.
+	mkdir -p "$TARGET_MNT/dev" "$TARGET_MNT/proc" "$TARGET_MNT/sys"
+	[ -e "$TARGET_MNT/etc/mtab" ] || ln -sf /proc/mounts "$TARGET_MNT/etc/mtab"
+	mount -o bind /dev "$TARGET_MNT/dev" >>"$LOG" 2>&1 || die "挂载 /dev 到目标系统失败"
+	mount -o bind /proc "$TARGET_MNT/proc" >>"$LOG" 2>&1 || die "挂载 /proc 到目标系统失败"
+	mount -o bind /sys "$TARGET_MNT/sys" >>"$LOG" 2>&1 || die "挂载 /sys 到目标系统失败"
+	CHROOT_MOUNTED=1
+	GRUB_TARGET_SCRIPT="/tmp/.virtagent-grub-install.$$"
+	if [ "$BOOT" = "uefi" ]; then
+		mkdir -p "$EFI_MNT"
+		cat > "$GRUB_TARGET_SCRIPT" <<'EOF'
+#!/bin/sh
+set -e
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+grub-install --target=x86_64-efi --efi-directory=/boot/efi \
+  --bootloader-id=virtagentos --removable --no-nvram
+EOF
+	else
+		cat > "$GRUB_TARGET_SCRIPT" <<EOF
+#!/bin/sh
+set -e
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+grub-install --target=i386-pc --boot-directory=/boot "$DISK"
+EOF
+	fi
+	chmod 0755 "$GRUB_TARGET_SCRIPT"
+	mv "$GRUB_TARGET_SCRIPT" "$TARGET_MNT/tmp/.virtagent-grub-install"
+	if ! chroot "$TARGET_MNT" /bin/sh /tmp/.virtagent-grub-install >>"$LOG" 2>&1; then
+		rm -f "$TARGET_MNT/tmp/.virtagent-grub-install"
+		die "GRUB 引导安装失败（$BOOT）"
+	fi
+	rm -f "$TARGET_MNT/tmp/.virtagent-grub-install"
+	# Prefer update-grub on Debian so future kernel updates are consistent,
+	# but always verify/fall back to our deterministic config.
+	if [ -x "$TARGET_MNT/usr/sbin/update-grub" ] || [ -x "$TARGET_MNT/usr/sbin/grub-mkconfig" ]; then
+		if [ -x "$TARGET_MNT/usr/sbin/update-grub" ]; then
+			chroot "$TARGET_MNT" /usr/sbin/update-grub >>"$LOG" 2>&1 || true
+		fi
+	fi
+	# Deterministic config: always ensure root=UUID=... is present.
+	if [ ! -s "$TARGET_MNT/boot/grub/grub.cfg" ] || ! grep -q "root=UUID=$ROOT_UUID" "$TARGET_MNT/boot/grub/grub.cfg"; then
+		write_grub_cfg
+	fi
+	if [ "$BOOT" = "uefi" ]; then
+		[ -f "$EFI_MNT/EFI/BOOT/BOOTX64.EFI" ] || [ -f "$EFI_MNT/EFI/virtagentos/grubx64.efi" ] || die "ESP 中缺少 UEFI 引导文件"
+	else
+		[ -f "$TARGET_MNT/boot/grub/i386-pc/core.img" ] || [ -f "$TARGET_MNT/boot/grub/i386-pc/normal.mod" ] || die "GRUB BIOS 文件未正确安装"
+	fi
+
+# ---------- finish ----------
+info "[6/6] 同步数据并完成安装"
+sync
+cleanup
+trap - EXIT INT TERM
+
+info "安装完成。"
+if [ -n "$DATA_PART" ]; then
+	info "系统分区: $ROOT_PART ($ROOT_FS) -> /，数据分区: $DATA_PART ($DATA_FS) -> /data"
+else
+	info "系统分区: $ROOT_PART ($ROOT_FS) -> /（/data 位于系统分区）"
+fi
+info "引导模式: $BOOT / $LAYOUT; 请从 $DISK 启动。"
+info "首次启动后访问 http://<主机IP>:8080，默认账号 admin / virtagent123。"

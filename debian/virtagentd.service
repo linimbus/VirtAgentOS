@@ -1,0 +1,14 @@
+[Unit]
+Description=VirtAgentOS management daemon (Debian)
+After=network-online.target libvirtd.service
+Wants=network-online.target libvirtd.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/virtagentos/virtagentos.conf
+ExecStart=/usr/bin/virtagentd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

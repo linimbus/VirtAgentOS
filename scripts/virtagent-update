@@ -1,0 +1,624 @@
+#!/bin/sh
+# VirtAgentOS online system updater (POSIX sh / BusyBox ash compatible).
+#
+# Usage:
+#   virtagent-update apply --source http://host/updates/ --version 0.2.0 \
+#       [--data-dir /var/lib/virtagentos] [--root /] [--no-reboot] [--reboot-delay 5]
+#   virtagent-update restore --backup-dir /var/lib/virtagentos/updates/backups/0.1.0-... \
+#       [--data-dir /var/lib/virtagentos] [--root /] [--no-reboot] [--reboot-delay 5]
+#
+# The update package is a zip archive containing:
+#   manifest.json  - formatVersion, product, version, files checksums
+#   rootfs.tar.gz  - complete root filesystem tree (excluding runtime/data dirs)
+#
+# Every successful apply/restore writes state.json/history and either schedules
+# an automatic reboot (real root only) or reports that a reboot is required.
+# On any failure after files started changing, the pre-update backup is restored
+# automatically and the error is recorded in state.json and returned as stderr.
+set -u
+
+DATA_DIR="${VIRTAGENT_DATA_DIR:-/var/lib/virtagentos}"
+ROOT="${VIRTAGENT_UPDATE_ROOT:-/}"
+NO_REBOOT=0
+REBOOT_DELAY="${VIRTAGENT_UPDATE_REBOOT_DELAY:-5}"
+FETCH_BIN="${VIRTAGENT_FETCH_BIN:-}"
+
+ACTION="${1:-}"
+if [ $# -gt 0 ]; then shift; fi
+SOURCE=""
+TARGET_VERSION=""
+BACKUP_DIR_ARG=""
+EXPECTED_SHA=""
+RECORD_ACTION=""
+
+usage() {
+	cat <<'EOF'
+用法:
+  virtagent-update apply --source <http(s)://.../updates/> --version <版本> [--data-dir DIR] [--root DIR] [--no-reboot] [--reboot-delay N]
+  virtagent-update restore --backup-dir <备份目录> [--data-dir DIR] [--root DIR] [--no-reboot] [--reboot-delay N]
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--source) SOURCE="${2:-}"; shift 2 ;;
+	--source=*) SOURCE="${1#*=}"; shift ;;
+	--version) TARGET_VERSION="${2:-}"; shift 2 ;;
+	--version=*) TARGET_VERSION="${1#*=}"; shift ;;
+	--backup-dir) BACKUP_DIR_ARG="${2:-}"; shift 2 ;;
+	--backup-dir=*) BACKUP_DIR_ARG="${1#*=}"; shift ;;
+	--data-dir) DATA_DIR="${2:-}"; shift 2 ;;
+	--data-dir=*) DATA_DIR="${1#*=}"; shift ;;
+	--root) ROOT="${2:-}"; shift 2 ;;
+	--root=*) ROOT="${1#*=}"; shift ;;
+	--sha256) EXPECTED_SHA="${2:-}"; shift 2 ;;
+	--sha256=*) EXPECTED_SHA="${1#*=}"; shift ;;
+	--record-action) RECORD_ACTION="${2:-}"; shift 2 ;;
+	--record-action=*) RECORD_ACTION="${1#*=}"; shift ;;
+	--reboot-delay) REBOOT_DELAY="${2:-}"; shift 2 ;;
+	--reboot-delay=*) REBOOT_DELAY="${1#*=}"; shift ;;
+	--no-reboot) NO_REBOOT=1; shift ;;
+	--help|-h) usage; exit 0 ;;
+	*) echo "未知参数: $1" >&2; usage >&2; exit 2 ;;
+	esac
+done
+
+case "$ACTION" in
+apply|restore) ;;
+*) usage >&2; exit 2 ;;
+esac
+case "$RECORD_ACTION" in
+apply|rollback) ;;
+*)
+	if [ "$ACTION" = "restore" ]; then RECORD_ACTION="rollback"; else RECORD_ACTION="apply"; fi
+	;;
+esac
+
+case "$REBOOT_DELAY" in
+''|*[!0-9]*) REBOOT_DELAY=5 ;;
+esac
+
+# Normalize root. When root is "/" R is empty so "$R/$rel" yields "/$rel".
+case "$ROOT" in
+""|"/") ROOT="/"; R="" ;;
+*) ROOT="${ROOT%/}"; R="$ROOT" ;;
+esac
+
+UPDATES_DIR="$DATA_DIR/updates"
+TMP_DIR="$UPDATES_DIR/tmp"
+STAGE_DIR="$UPDATES_DIR/staging"
+BACKUPS_DIR="$UPDATES_DIR/backups"
+STATE_FILE="$UPDATES_DIR/state.json"
+LOG_FILE="$UPDATES_DIR/update.log"
+
+mkdir -p "$UPDATES_DIR" "$TMP_DIR" "$BACKUPS_DIR" || {
+	echo "无法创建更新数据目录 $UPDATES_DIR" >&2
+	exit 1
+}
+chmod 0700 "$UPDATES_DIR" "$BACKUPS_DIR" 2>/dev/null || true
+
+if [ ! -f "$STATE_FILE" ] || ! jq -e . "$STATE_FILE" >/dev/null 2>&1; then
+	printf '%s\n' '{"current":null,"history":[]}' >"$STATE_FILE"
+fi
+
+if [ -z "$FETCH_BIN" ]; then
+	FETCH_BIN="$(command -v virtagent-fetch 2>/dev/null || true)"
+fi
+if [ -z "$FETCH_BIN" ]; then
+	for p in /usr/bin/virtagent-fetch /usr/local/bin/virtagent-fetch; do
+		if [ -x "$p" ]; then FETCH_BIN="$p"; break; fi
+	done
+fi
+
+if command -v flock >/dev/null 2>&1; then
+	exec 9>"$UPDATES_DIR/update.lock"
+	if ! flock -n 9; then
+		echo "另一个系统更新任务正在执行" >&2
+		exit 1
+	fi
+fi
+
+now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+log_line() {
+	printf '%s\n' "$*"
+	printf '%s %s\n' "$(now_iso)" "$*" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+progress() {
+	pct="$1"
+	shift
+	msg="$*"
+	printf '[%s%%] %s\n' "$pct" "$msg"
+	printf '%s [%s%%] %s\n' "$(now_iso)" "$pct" "$msg" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+require_cmd() {
+	if ! command -v "$1" >/dev/null 2>&1 && [ ! -x "$1" ]; then
+		fail "缺少必要命令: $1"
+	fi
+}
+
+read_version() {
+	if [ -r "$R/etc/virtagentos/version" ]; then
+		tr -d '\r\n' <"$R/etc/virtagentos/version"
+	else
+		printf '%s' "unknown"
+	fi
+}
+
+OP_ID=""
+OP_STARTED=""
+OP_FROM=""
+OP_TO=""
+OP_PACKAGE=""
+OP_SOURCE="$SOURCE"
+BACKUP_DIR=""
+APPLY_STARTED=0
+ROLLBACK_DONE=0
+
+# op_json status stage message error rolledBack rebootRequired rebootSimulated backup finished
+op_json() {
+	jq -n \
+		--arg id "$OP_ID" --arg action "$RECORD_ACTION" --arg status "$1" --arg stage "$2" \
+		--arg from "$OP_FROM" --arg to "$OP_TO" --arg msg "$3" --arg err "$4" \
+		--arg src "$OP_SOURCE" --arg pkg "$OP_PACKAGE" --arg backup "${8:-}" \
+		--arg started "$OP_STARTED" --arg finished "${9:-}" \
+		--argjson rolled "$5" --argjson rebootReq "$6" --argjson rebootSim "$7" \
+		--argjson delay "$REBOOT_DELAY" \
+		'{id:$id, action:$action, status:$status, fromVersion:$from, toVersion:$to,
+		  stage:$stage, message:$msg, error:$err, sourceUrl:$src, package:$pkg,
+		  backupDir:$backup, rolledBack:$rolled, rebootRequired:$rebootReq,
+		  rebootSimulated:$rebootSim, rebootDelaySeconds:$delay,
+		  startedAt:$started, finishedAt:$finished}'
+}
+
+# Real implementation (cannot override itself in POSIX sh, so defined below via another name)
+_running_json() {
+	stage="$1"
+	msg="$2"
+	op="$(op_json running "$stage" "$msg" "" false false false "${BACKUP_DIR:-}" "" 2>/dev/null)" || return 1
+	tmp="$STATE_FILE.tmp.$$"
+	jq --argjson op "$op" '.current=$op' "$STATE_FILE" >"$tmp" && mv -f "$tmp" "$STATE_FILE"
+}
+
+finish_state() {
+	status="$1"
+	stage="$2"
+	msg="$3"
+	err="$4"
+	rolled="$5"
+	reboot_req="$6"
+	reboot_sim="$7"
+	finished="$(now_iso)"
+	op="$(op_json "$status" "$stage" "$msg" "$err" "$rolled" "$reboot_req" "$reboot_sim" "${BACKUP_DIR:-}" "$finished" 2>/dev/null)" || op=""
+	if [ -n "$op" ]; then
+		tmp="$STATE_FILE.tmp.$$"
+		if jq --argjson op "$op" '.current=$op | .history=([$op]+((.history // [])[:49]))' "$STATE_FILE" >"$tmp"; then
+			mv -f "$tmp" "$STATE_FILE"
+		else
+			rm -f "$tmp"
+		fi
+	fi
+}
+
+restore_backup() {
+	bdir="$1"
+	[ -d "$bdir" ] || return 1
+	if [ -s "$bdir/files.tar.gz" ]; then
+		if ! (cd "$ROOT" && gzip -dc "$bdir/files.tar.gz" | tar -xf -); then
+			return 1
+		fi
+	fi
+	if [ -f "$bdir/added.list" ]; then
+		while IFS= read -r rel; do
+			[ -n "$rel" ] || continue
+			rm -f "$R/$rel" 2>/dev/null || true
+		done <"$bdir/added.list"
+	fi
+	sync 2>/dev/null || true
+	return 0
+}
+
+fail() {
+	err="$*"
+	printf 'ERROR: %s\n' "$err" >&2
+	printf '%s ERROR: %s\n' "$(now_iso)" "$err" >>"$LOG_FILE" 2>/dev/null || true
+	rolled=false
+	if [ "$APPLY_STARTED" = "1" ] && [ "$ROLLBACK_DONE" = "0" ] && [ -n "${BACKUP_DIR:-}" ] && [ -d "$BACKUP_DIR" ]; then
+		ROLLBACK_DONE=1
+		progress 90 "更新失败，正在自动回滚到版本 $OP_FROM ..."
+		if restore_backup "$BACKUP_DIR"; then
+			rolled=true
+			err="$err（已自动回滚到版本 $OP_FROM）"
+			log_line "已自动回滚到版本 $OP_FROM"
+		else
+			err="$err（自动回滚失败，备份位于 $BACKUP_DIR）"
+		fi
+	fi
+	finish_state failed "failed" "更新失败: $err" "$err" "$rolled" false false
+	exit 1
+}
+
+cleanup_work() {
+	rm -rf "$STAGE_DIR" 2>/dev/null || true
+	rm -f "$TMP_DIR/index.json" "$TMP_DIR/pkg.zip" "$TMP_DIR/oldbackup.list" "$TMP_DIR/safety.list" 2>/dev/null || true
+	rmdir "$TMP_DIR" 2>/dev/null || true
+}
+
+schedule_reboot() {
+	msg="$1"
+	reboot_sim="$2"
+	finish_state success "done" "$msg" "" false true "$reboot_sim"
+	log_line "$msg"
+	progress 100 "$msg"
+	cleanup_work
+	if [ "$ROOT" = "/" ] && [ "$NO_REBOOT" != "1" ]; then
+		(
+			sleep "$REBOOT_DELAY"
+			if command -v reboot >/dev/null 2>&1; then
+				reboot
+			elif command -v systemctl >/dev/null 2>&1; then
+				systemctl reboot
+			fi
+		) >/dev/null 2>&1 &
+	fi
+}
+
+backup_paths() {
+	# backup_paths <list-file> <from-version> <to-version> <action>
+	list_file="$1"
+	from_v="$2"
+	to_v="$3"
+	backup_action="$4"
+	[ -f "$list_file" ] || return 1
+	ts="$(date -u +%Y%m%d-%H%M%S)"
+	safe_from="$(printf '%s' "$from_v" | tr -c 'A-Za-z0-9._+-' '_')"
+	[ -n "$safe_from" ] || safe_from="unknown"
+	bdir="$BACKUPS_DIR/${safe_from}-${ts}"
+	n=1
+	while [ -e "$bdir" ]; do
+		bdir="$BACKUPS_DIR/${safe_from}-${ts}-$n"
+		n=$((n + 1))
+	done
+	mkdir -p "$bdir" || return 1
+	chmod 0700 "$bdir" 2>/dev/null || true
+	: >"$bdir/existing.list"
+	: >"$bdir/added.list"
+	while IFS= read -r rel; do
+		[ -n "$rel" ] || continue
+		case "$rel" in
+		/*|*..*|.|..) return 1 ;;
+		esac
+		if [ -e "$R/$rel" ] || [ -L "$R/$rel" ]; then
+			printf '%s\n' "$rel" >>"$bdir/existing.list"
+		else
+			printf '%s\n' "$rel" >>"$bdir/added.list"
+		fi
+	done <"$list_file"
+	ex_count="$(wc -l <"$bdir/existing.list" | tr -d ' ')"
+	add_count="$(wc -l <"$bdir/added.list" | tr -d ' ')"
+	if [ "$ex_count" != "0" ]; then
+		if ! (cd "$ROOT" && tar -cf "$bdir/files.tar" -T "$bdir/existing.list"); then
+			rm -f "$bdir/files.tar"
+			return 1
+		fi
+		if ! gzip -1 <"$bdir/files.tar" >"$bdir/files.tar.gz"; then
+			rm -f "$bdir/files.tar"
+			return 1
+		fi
+		rm -f "$bdir/files.tar"
+	fi
+	jq -n \
+		--arg id "$(basename "$bdir")" --arg from "$from_v" --arg to "$to_v" \
+		--arg created "$(now_iso)" --arg action "$backup_action" \
+		--argjson existing "$ex_count" --argjson added "$add_count" \
+		'{id:$id, fromVersion:$from, toVersion:$to, createdAt:$created, action:$action,
+		  existingCount:$existing, addedCount:$added}' >"$bdir/meta.json" || return 1
+	BACKUP_DIR="$bdir"
+	return 0
+}
+
+validate_version_arg() {
+	v="$1"
+	case "$v" in
+	''|*[!A-Za-z0-9._+-]*) fail "版本号无效: $v" ;;
+	esac
+	if [ "${#v}" -gt 40 ]; then fail "版本号过长"; fi
+}
+
+run_apply() {
+	OP_ID="upd-$(date -u +%Y%m%d%H%M%S)-$$"
+	OP_STARTED="$(now_iso)"
+	OP_FROM="$(read_version)"
+	OP_TO="$TARGET_VERSION"
+	OP_PACKAGE=""
+	OP_SOURCE="$SOURCE"
+	BACKUP_DIR=""
+	APPLY_STARTED=0
+	ROLLBACK_DONE=0
+
+	[ -n "$TARGET_VERSION" ] || fail "缺少 --version 参数"
+	validate_version_arg "$TARGET_VERSION"
+	case "$SOURCE" in
+	http://*|https://*) ;;
+	*) fail "更新源地址必须为 http:// 或 https:// 开头" ;;
+	esac
+	SOURCE="${SOURCE%/}"
+	OP_SOURCE="$SOURCE"
+	[ -n "$FETCH_BIN" ] && [ -x "$FETCH_BIN" ] || fail "未找到 virtagent-fetch 下载工具"
+	require_cmd jq
+	require_cmd unzip
+	require_cmd tar
+	require_cmd gzip
+	require_cmd sha256sum
+	require_cmd awk
+	require_cmd sed
+	require_cmd sort
+	require_cmd find
+
+	if [ "$ROOT" = "/" ]; then
+		rootfs="$(awk '$2=="/"{print $3; exit}' /proc/mounts 2>/dev/null || true)"
+		case "$rootfs" in
+		rootfs|tmpfs|ramfs) fail "当前为 Live/临时根文件系统，不支持在线更新；请先安装到磁盘" ;;
+		esac
+	fi
+
+	_running_json "preparing" "准备更新到版本 $TARGET_VERSION ..." || fail "写入更新状态失败"
+	progress 3 "开始更新: $OP_FROM -> $TARGET_VERSION"
+
+	mkdir -p "$TMP_DIR" "$STAGE_DIR" || fail "无法创建临时目录"
+	rm -rf "$STAGE_DIR" 2>/dev/null || true
+	mkdir -p "$STAGE_DIR" || fail "无法创建解压目录"
+
+	progress 5 "读取更新源索引 $SOURCE/index.json"
+	rm -f "$TMP_DIR/index.json"
+	if ! "$FETCH_BIN" -url "$SOURCE/index.json" -o "$TMP_DIR/index.json" --timeout 30 >/dev/null 2>"$TMP_DIR/fetch.err"; then
+		ferr="$(cat "$TMP_DIR/fetch.err" 2>/dev/null || true)"
+		rm -f "$TMP_DIR/fetch.err"
+		fail "获取更新源索引失败: ${ferr:-$SOURCE/index.json}"
+	fi
+	if ! jq -e '.product=="VirtAgentOS" and (.versions|type=="array")' "$TMP_DIR/index.json" >/dev/null 2>&1; then
+		fail "更新源索引格式无效"
+	fi
+	entry="$(jq -c --arg v "$TARGET_VERSION" '[.versions[]? | select(.version==$v)][0] // empty' "$TMP_DIR/index.json")"
+	[ -n "$entry" ] || fail "更新源中不存在版本 $TARGET_VERSION"
+	FILE="$(printf '%s' "$entry" | jq -r '.file // empty')"
+	WANT_SHA="$(printf '%s' "$entry" | jq -r '.sha256 // empty' | tr 'A-F' 'a-f')"
+	case "$FILE" in
+	''|*/*|*..*) fail "更新源索引中的包文件名无效: $FILE" ;;
+	esac
+	if [ -n "$EXPECTED_SHA" ]; then
+		EXPECTED_SHA="$(printf '%s' "$EXPECTED_SHA" | tr 'A-F' 'a-f')"
+		if [ "$WANT_SHA" != "" ] && [ "$WANT_SHA" != "$EXPECTED_SHA" ]; then
+			fail "更新源索引校验和与期望不一致"
+		fi
+		WANT_SHA="$EXPECTED_SHA"
+	fi
+	case "$WANT_SHA" in
+	*[!0-9a-f]*) fail "更新包缺少有效的 SHA-256 校验和" ;;
+	esac
+	if [ "${#WANT_SHA}" -ne 64 ]; then fail "更新包缺少有效的 SHA-256 校验和"; fi
+	OP_PACKAGE="$FILE"
+
+	progress 15 "下载更新包 $FILE ..."
+	rm -f "$TMP_DIR/pkg.zip"
+	if ! "$FETCH_BIN" -url "$SOURCE/$FILE" -o "$TMP_DIR/pkg.zip" --sha256 "$WANT_SHA" --timeout 600 >/dev/null 2>"$TMP_DIR/fetch.err"; then
+		ferr="$(cat "$TMP_DIR/fetch.err" 2>/dev/null || true)"
+		rm -f "$TMP_DIR/fetch.err"
+		fail "下载或校验更新包失败: ${ferr:-$FILE}"
+	fi
+	rm -f "$TMP_DIR/fetch.err"
+
+	_running_json "extracting" "解压并校验更新包 $FILE ..." || true
+	progress 35 "解压并校验更新包 $FILE ..."
+	if ! unzip -q -o "$TMP_DIR/pkg.zip" -d "$STAGE_DIR" >/dev/null 2>"$STAGE_DIR/unzip.err"; then
+		uerr="$(cat "$STAGE_DIR/unzip.err" 2>/dev/null || true)"
+		fail "解压更新包失败: ${uerr:-$FILE}"
+	fi
+	rm -f "$STAGE_DIR/unzip.err"
+	[ -f "$STAGE_DIR/manifest.json" ] || fail "更新包缺少 manifest.json"
+	[ -f "$STAGE_DIR/rootfs.tar.gz" ] || fail "更新包缺少 rootfs.tar.gz"
+	if ! jq -e --arg v "$TARGET_VERSION" '.formatVersion==1 and .product=="VirtAgentOS" and .version==$v' "$STAGE_DIR/manifest.json" >/dev/null 2>&1; then
+		fail "更新包 manifest 无效或版本不匹配"
+	fi
+	if ! (gzip -dc "$STAGE_DIR/rootfs.tar.gz" | tar -tf - >"$STAGE_DIR/tar.list"); then
+		fail "更新包 rootfs.tar.gz 损坏"
+	fi
+	if ! awk 'BEGIN{bad=0} /^\//{bad=1} {n=split($0,a,"/"); for(i=1;i<=n;i++) if(a[i]=="..") bad=1} END{exit bad}' "$STAGE_DIR/tar.list"; then
+		fail "更新包包含不安全的路径"
+	fi
+	mkdir -p "$STAGE_DIR/rootfs" || fail "无法创建解压根目录"
+	if ! (gzip -dc "$STAGE_DIR/rootfs.tar.gz" | tar -xf - -C "$STAGE_DIR/rootfs"); then
+		fail "解压更新包 rootfs.tar.gz 失败"
+	fi
+	for req in etc/virtagentos/version boot/vmlinuz usr/bin/virtagentd usr/bin/virtagent usr/bin/virtagent-fetch usr/libexec/virtagentos/virtagent-update; do
+		[ -e "$STAGE_DIR/rootfs/$req" ] || fail "更新包缺少必要文件: $req"
+	done
+	[ -s "$STAGE_DIR/rootfs/boot/vmlinuz" ] || fail "更新包内核文件 boot/vmlinuz 为空"
+	pkgver="$(tr -d '\r\n' <"$STAGE_DIR/rootfs/etc/virtagentos/version")"
+	[ "$pkgver" = "$TARGET_VERSION" ] || fail "更新包版本文件不匹配: $pkgver != $TARGET_VERSION"
+	jq -r '.files[]? | "\(.sha256) \(.path)"' "$STAGE_DIR/manifest.json" >"$STAGE_DIR/files.sha256"
+	while read -r want path; do
+		[ -n "$path" ] || continue
+		got="$(sha256sum "$STAGE_DIR/rootfs/$path" 2>/dev/null | awk '{print $1}')"
+		[ "$got" = "$want" ] || fail "更新包文件校验失败: $path"
+	done <"$STAGE_DIR/files.sha256"
+
+	if ! (cd "$STAGE_DIR/rootfs" && { find . -type f; find . -type l; }) | sed 's|^\./||' | LC_ALL=C sort >"$TMP_DIR/entries.txt"; then
+		fail "生成待更新文件列表失败"
+	fi
+	[ -s "$TMP_DIR/entries.txt" ] || fail "更新包不包含任何文件"
+
+	_running_json "backing-up" "备份当前版本 $OP_FROM ..." || true
+	progress 45 "备份当前版本 $OP_FROM ..."
+	if ! backup_paths "$TMP_DIR/entries.txt" "$OP_FROM" "$TARGET_VERSION" "$RECORD_ACTION"; then
+		BACKUP_DIR=""
+		fail "备份当前系统文件失败"
+	fi
+	APPLY_STARTED=1
+
+	_running_json "applying" "应用更新文件..." || true
+	progress 55 "应用更新文件到系统..."
+	total="$(wc -l <"$TMP_DIR/entries.txt" | tr -d ' ')"
+	idx=0
+	while IFS= read -r rel; do
+		[ -n "$rel" ] || continue
+		src="$STAGE_DIR/rootfs/$rel"
+		dst="$R/$rel"
+		parent="${dst%/*}"
+		[ -n "$parent" ] || parent="/"
+		if ! mkdir -p "$parent"; then
+			fail "创建目录失败: $parent"
+		fi
+		tmp="${dst}.virtagent-new.$$"
+		rm -f "$tmp" 2>/dev/null || true
+		if ! cp -a "$src" "$tmp"; then
+			rm -f "$tmp" 2>/dev/null || true
+			fail "复制更新文件失败: $rel"
+		fi
+		if [ -d "$dst" ] && [ ! -L "$dst" ]; then
+			rm -f "$tmp" 2>/dev/null || true
+			fail "目标路径是目录，无法替换为更新文件: $rel"
+		fi
+		if [ -L "$dst" ]; then
+			rm -f "$dst" 2>/dev/null || fail "无法替换符号链接: $rel"
+		fi
+		if ! mv -f "$tmp" "$dst"; then
+			rm -f "$tmp" 2>/dev/null || true
+			fail "替换目标文件失败: $rel"
+		fi
+		idx=$((idx + 1))
+		if [ "$total" -gt 0 ] && [ $((idx % 100)) -eq 0 ] && [ "$idx" -lt "$total" ]; then
+			pct=$((55 + idx * 25 / total))
+			progress "$pct" "正在应用更新文件 ($idx/$total) ..."
+		fi
+	done <"$TMP_DIR/entries.txt"
+	sync 2>/dev/null || true
+
+	_running_json "verifying" "校验已安装文件..." || true
+	progress 82 "校验已安装的版本与关键文件..."
+	installed="$(read_version)"
+	[ "$installed" = "$TARGET_VERSION" ] || fail "更新后版本文件校验失败: $installed"
+	[ -s "$R/boot/vmlinuz" ] || fail "更新后内核文件校验失败"
+	while read -r want path; do
+		[ -n "$path" ] || continue
+		got="$(sha256sum "$R/$path" 2>/dev/null | awk '{print $1}')"
+		[ "$got" = "$want" ] || fail "更新后文件校验失败: $path"
+	done <"$STAGE_DIR/files.sha256"
+
+	if [ "$ROOT" != "/" ]; then
+		msg="更新成功（测试根目录 $ROOT，未执行真实重启），请重启系统以完成更新"
+		schedule_reboot "$msg" true
+	elif [ "$NO_REBOOT" = "1" ]; then
+		msg="更新成功，请手动重启系统以完成更新"
+		schedule_reboot "$msg" false
+	else
+		msg="更新成功，系统将在 ${REBOOT_DELAY} 秒后自动重启以完成更新"
+		schedule_reboot "$msg" false
+	fi
+}
+
+run_restore() {
+	OP_ID="rbk-$(date -u +%Y%m%d%H%M%S)-$$"
+	OP_STARTED="$(now_iso)"
+	OP_FROM="$(read_version)"
+	OP_TO=""
+	OP_PACKAGE=""
+	OP_SOURCE=""
+	BACKUP_DIR=""
+	APPLY_STARTED=0
+	ROLLBACK_DONE=0
+
+	[ -n "$BACKUP_DIR_ARG" ] || fail "缺少 --backup-dir 参数"
+	[ -d "$BACKUP_DIR_ARG" ] || fail "备份目录不存在: $BACKUP_DIR_ARG"
+	[ -f "$BACKUP_DIR_ARG/meta.json" ] || fail "备份缺少 meta.json"
+	old_backup="$BACKUP_DIR_ARG"
+	OP_TO="$(jq -r '.fromVersion // empty' "$old_backup/meta.json" 2>/dev/null || true)"
+	[ -n "$OP_TO" ] || fail "无法读取备份的源版本"
+	OP_PACKAGE="$(basename "$old_backup")"
+	require_cmd jq
+	require_cmd tar
+	require_cmd gzip
+	require_cmd sha256sum
+	require_cmd awk
+
+	if [ "$ROOT" = "/" ]; then
+		rootfs="$(awk '$2=="/"{print $3; exit}' /proc/mounts 2>/dev/null || true)"
+		case "$rootfs" in
+		rootfs|tmpfs|ramfs) fail "当前为 Live/临时根文件系统，不支持在线回退；请先安装到磁盘" ;;
+		esac
+	fi
+
+	_running_json "preparing" "准备从本地备份回退到版本 $OP_TO ..." || fail "写入更新状态失败"
+	progress 5 "准备回退: $OP_FROM -> $OP_TO"
+
+	mkdir -p "$TMP_DIR" || fail "无法创建临时目录"
+	rm -f "$TMP_DIR/oldbackup.list" "$TMP_DIR/safety.list"
+	: >"$TMP_DIR/safety.list"
+
+	# Build safety list: files that currently exist and will be overwritten or removed.
+	if [ -s "$old_backup/files.tar.gz" ]; then
+		if ! (gzip -dc "$old_backup/files.tar.gz" | tar -tf - >"$TMP_DIR/oldbackup.list"); then
+			fail "读取本地备份归档失败"
+		fi
+		while IFS= read -r p; do
+			case "$p" in */|"") continue ;; esac
+			p="${p#./}"
+			if [ -e "$R/$p" ] || [ -L "$R/$p" ]; then
+				printf '%s\n' "$p" >>"$TMP_DIR/safety.list"
+			fi
+		done <"$TMP_DIR/oldbackup.list"
+	fi
+	if [ -f "$old_backup/added.list" ]; then
+		while IFS= read -r p; do
+			[ -n "$p" ] || continue
+			if [ -e "$R/$p" ] || [ -L "$R/$p" ]; then
+				printf '%s\n' "$p" >>"$TMP_DIR/safety.list"
+			fi
+		done <"$old_backup/added.list"
+	fi
+	LC_ALL=C sort -u "$TMP_DIR/safety.list" >"$TMP_DIR/safety.list.u" && mv -f "$TMP_DIR/safety.list.u" "$TMP_DIR/safety.list"
+
+	progress 35 "备份当前版本 $OP_FROM ..."
+	if [ -s "$TMP_DIR/safety.list" ]; then
+		if ! backup_paths "$TMP_DIR/safety.list" "$OP_FROM" "$OP_TO" "rollback"; then
+			BACKUP_DIR=""
+			fail "回退前备份当前系统失败"
+		fi
+	else
+		# Nothing currently exists that would change; still create a meta backup dir.
+		: >"$TMP_DIR/safety.list"
+		if ! backup_paths "$TMP_DIR/safety.list" "$OP_FROM" "$OP_TO" "rollback"; then
+			BACKUP_DIR=""
+			fail "回退前备份当前系统失败"
+		fi
+	fi
+	APPLY_STARTED=1
+
+	_running_json "restoring" "从本地备份恢复版本 $OP_TO 的文件..." || true
+	progress 55 "从本地备份恢复版本 $OP_TO 的文件..."
+	if ! restore_backup "$old_backup"; then
+		fail "从备份恢复文件失败"
+	fi
+	progress 82 "校验回退后的版本..."
+	restored="$(read_version)"
+	[ "$restored" = "$OP_TO" ] || fail "回退后版本文件校验失败: $restored != $OP_TO"
+	[ -s "$R/boot/vmlinuz" ] || fail "回退后内核文件校验失败"
+
+	if [ "$ROOT" != "/" ]; then
+		msg="回退到版本 $OP_TO 成功（测试根目录 $ROOT，未执行真实重启），请重启系统以完成回退"
+		schedule_reboot "$msg" true
+	elif [ "$NO_REBOOT" = "1" ]; then
+		msg="已回退到版本 $OP_TO，请手动重启系统以完成回退"
+		schedule_reboot "$msg" false
+	else
+		msg="已回退到版本 $OP_TO，系统将在 ${REBOOT_DELAY} 秒后自动重启以完成回退"
+		schedule_reboot "$msg" false
+	fi
+}
+
+case "$ACTION" in
+apply) run_apply ;;
+restore) run_restore ;;
+esac

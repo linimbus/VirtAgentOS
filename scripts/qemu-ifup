@@ -1,0 +1,24 @@
+#!/bin/sh
+# VirtAgentOS QEMU tap up helper.
+# QEMU calls this script with the tap interface name as $1.
+set -e
+
+TAP="$1"
+if [ -z "$TAP" ]; then
+  echo "qemu-ifup: missing tap interface name" >&2
+  exit 1
+fi
+
+MAP="/var/lib/virtagentos/tap-bridge/$TAP"
+BR="va-br0"
+if [ -r "$MAP" ]; then
+  BR="$(tr -d ' \r\n' < "$MAP")"
+fi
+
+if ! ip link show dev "$BR" >/dev/null 2>&1; then
+  echo "qemu-ifup: bridge $BR does not exist" >&2
+  exit 1
+fi
+
+ip link set dev "$TAP" master "$BR"
+ip link set dev "$TAP" up
