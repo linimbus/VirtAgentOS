@@ -29,6 +29,8 @@ type Config struct {
 	QemuImg            string
 	Virsh              string
 	IP                 string
+	PCISysfsRoot       string
+	VFIODevice         string
 	StatusSyncEvery    time.Duration
 	DefaultDiskSizeGiB int
 	MaxVCPUs           int
@@ -69,6 +71,8 @@ func Load() Config {
 		QemuImg:            getenv("VIRTAGENT_QEMU_IMG", "qemu-img"),
 		Virsh:              getenv("VIRTAGENT_VIRSH", "virsh"),
 		IP:                 getenv("VIRTAGENT_IP", "ip"),
+		PCISysfsRoot:       getenv("VIRTAGENT_PCI_SYSFS", "/sys/bus/pci/devices"),
+		VFIODevice:         getenv("VIRTAGENT_VFIO_DEVICE", "/dev/vfio/vfio"),
 		StatusSyncEvery:    time.Duration(syncSec) * time.Second,
 		DefaultDiskSizeGiB: 5,
 		MaxVCPUs:           64,

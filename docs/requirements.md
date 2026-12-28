@@ -7,15 +7,21 @@
 **目标**：能安装到物理机，能创建并运行一台虚拟机，能通过命令行和基础 Web 页面查看状态。
 
 ### 1. 系统与内核
-- 提供可启动 ISO 和最简安装流程。
+- 提供可启动 ISO 和面向用户的引导式人工安装流程（安装向导、提示与 `--help` 为全英文）：Live ISO 启动后 tty1 自动进入安装向导（串口 ttyS0 仍可登录），引导用户选择目标磁盘、设置分区与文件系统、配置网络、输入并二次确认 root 密码，确认后安装并在完成后**默认自动重启**进入已安装系统（`--no-reboot` 可关闭自动重启）；已安装系统恢复普通 tty1 登录。同时保留非交互安装参数（`--yes`、`--root-password`/`--root-password-file`、`--primary-nic`、`--no-reboot` 等）。
 - ISO 同时支持传统 BIOS（isolinux）与 UEFI（GRUB2 x86_64-efi，El Torito EFI 与 isohybrid GPT/MBR EFI 分区）引导，支持光盘与 USB 启动；可用 OVMF 固件验证。
-- ISO 安装支持自定义分区布局与大小：系统根分区与 `/data` 数据分区可安装到不同分区，UEFI 自动创建 ESP，可选 swap；支持根分区 ext4/xfs/btrfs 与数据分区 ext4/xfs/btrfs/vfat；安装脚本支持交互向导与非交互参数，并支持复用磁盘管理工具预先分好的分区。
+- ISO 安装支持自定义分区布局与大小：系统根分区与 `/data` 数据分区可安装到不同分区，UEFI 自动创建 ESP，可选 swap；支持根分区 ext4/xfs/btrfs 与数据分区 ext4/xfs/btrfs/vfat；安装脚本支持交互向导（自动分区或手动管理磁盘/复用已有分区）与非交互参数，并支持复用磁盘管理工具预先分好的分区；安装时设置 root 用户密码并持久写入目标系统。
+- ISO 安装向导网络配置完成后检查到 `github.com` 的连通性（`ping` 成功）；ping 通后可触发 root SSH 公钥查询：支持 GitHub、GitLab、Gitee、Codeberg 等同类公钥服务（`https://<host>/<username>.keys`）及自定义 URL，校验公钥格式并去重后写入已安装系统的 `/root/.ssh/authorized_keys`；非交互安装通过 `--ssh-key-source` 提供同类来源。
 - ISO 内置常用磁盘管理与文件系统工具（`parted`、`sfdisk`、`fdisk`、`gdisk`/`sgdisk`、`lsblk`、`blkid`、`wipefs`、`mkfs.ext4`、`mkfs.xfs`、`mkfs.btrfs`、`mkfs.vfat` 等），安装后通过 fstab 使用 UUID 持久挂载根分区、`/data` 与 EFI 分区。
-- 安装过程支持多网卡网络配置：检测所有物理以太网卡，交互模式下逐网卡询问使用 DHCP 自动获取 IP 或设置静态 IPv4/CIDR（可选网关与 DNS），非交互模式支持 `--net <网卡>:dhcp` / `--net <网卡>:static,<IP/CIDR>[,<网关>[,<DNS>]]` / `--net <网卡>:none`，未指定网卡默认 DHCP；配置持久写入目标系统（Debian `systemd-networkd` 每网卡 `.network` 文件）。
+- 安装过程支持多网卡网络配置：检测所有物理以太网卡，交互模式下先选择主网卡再逐网卡询问使用 DHCP 自动获取 IP、设置静态 IPv4/CIDR（可选网关与 DNS）或不配置，非交互模式支持 `--net <网卡>:dhcp` / `--net <网卡>:static,<IP/CIDR>[,<网关>[,<DNS>]]` / `--net <网卡>:none` 与 `--primary-nic <网卡>`，未指定网卡默认 DHCP；配置持久写入目标系统（NetworkManager 每网卡 `.nmconnection` 文件，主网卡记录与优先路由 metric）。
+- 标准版与 WiFi 版均集成 NetworkManager 网络管理工具包（`NetworkManager` 守护进程、`nmcli`、`nmtui`），替代 systemd-networkd 并保留 systemd-resolved DNS。
 - 内核支持 CPU 硬件虚拟化、KVM、基础内存管理和进程调度。
 - 支持 virtio-blk、virtio-net、virtio-serial 等基础虚拟设备。
 - 支持基础文件系统（ext4/xfs/btrfs/vfat 等）、块设备、网络设备和系统启动。
+- 支持 Web 文件管理显示当前目录所在磁盘空间使用率（总容量、已用、可用、百分比与进度条，越界/符号链接路径拒绝）。
+- 支持创建虚拟机时绑定多个 PCI/PCIe 设备直通（GPU、网卡、NVMe/SSD 等）：扫描宿主机 PCI 设备与 IOMMU/VFIO 状态，Web 表单/API/CLI 支持选择直通设备，校验设备存在性/格式/重复/跨 VM 占用冲突，写入 libvirt PCI hostdev 配置。
+- 支持虚拟机创建后记录 PCI/PCIe 直通设备元数据，启动虚拟机时由 libvirt 按 managed 模式绑定/解绑宿主机设备。
 - 提供最小 rootfs、初始化流程、系统日志和基础诊断命令。
+- 提供主流无线网卡驱动/固件与用户态工具（Intel/Qualcomm Atheros/Realtek/Broadcom/MediaTek/Marvell/TI 等固件，内核无线模块及 `wpa_supplicant`/`iw`/`rfkill`/`wireless-regdb`），并作为**独立 WiFi 发布版**打入 Live ISO、安装后的持久系统与 qcow2 镜像；标准版与 WiFi 版分别构建/发布到独立目录，互不覆盖。
 - 支持系统重启后恢复基础服务。
 
 ### 2. 虚拟机基础管理
@@ -61,7 +67,9 @@
 - 提供任务进度和错误信息展示。
 
 ### 7. 验收标准
-- 可以从 ISO 完成安装（ISO 支持 BIOS 与 UEFI 两种引导模式），可自定义系统/数据分区与文件系统并成功从安装后的磁盘启动。
+- 可以从 ISO 完成人工引导安装（ISO 支持 BIOS 与 UEFI 两种引导模式）：自定义系统/数据分区与文件系统、手动磁盘管理或复用已有分区、配置网卡 IP 并选择主网卡、输入 root 密码，安装完成后自动重启并从安装后的磁盘启动。
+- 可以在 Web 文件管理页查看目录所在磁盘空间使用率与可用空间。
+- 可以在创建虚拟机时选择宿主机 PCIe 设备（GPU/网卡/NVMe/SSD 等）绑定直通，并在虚拟机详情中查看绑定关系。
 - 可以创建并启动一台虚拟机，并支持 Web 创建时首次从上传到 `/data` 的 ISO 镜像启动。
 - 可以通过 CLI 和 Web 管理虚拟机。
 - 可以访问虚拟机控制台或画面（Web VNC 控制台、截图预览，以及可选启用的原生 VNC 开放链接）。

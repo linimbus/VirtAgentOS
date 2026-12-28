@@ -128,7 +128,7 @@ class Checker:
         return 0 if self.f == 0 else 1
 
 
-def test_mode(iso, mode, ck, expect_version):
+def test_mode(iso, mode, ck, expect_version, expect_wifi):
     label = mode
     q = None
     try:
@@ -146,9 +146,9 @@ def test_mode(iso, mode, ck, expect_version):
         uname = q.run("uname -r")
         ck.check(re.search(r"6\.12\.\d+.*amd64", uname) is not None,
                  "%s: Linux 6.12 LTS amd64 kernel" % label, uname)
-        svc = q.run("systemctl is-active virtagentd libvirtd ssh systemd-networkd systemd-resolved")
+        svc = q.run("systemctl is-active virtagentd libvirtd ssh NetworkManager systemd-resolved")
         lines = [x.strip() for x in svc.strip().splitlines() if x.strip()]
-        ck.check(lines == ["active"] * 5, "%s: systemd services active (virtagentd/libvirtd/ssh/networkd/resolved)" % label, svc)
+        ck.check(lines == ["active"] * 5, "%s: systemd services active (virtagentd/libvirtd/ssh/NetworkManager/resolved)" % label, svc)
         failed = q.run("systemctl --no-pager --failed --plain", 30)
         ck.check("0 loaded units listed" in failed, "%s: no failed systemd units" % label, failed)
         health = q.run("curl -s http://127.0.0.1:8080/api/v1/health")
@@ -169,9 +169,34 @@ def test_mode(iso, mode, ck, expect_version):
         cli = q.run("virtagent --server http://127.0.0.1:8080 login -u admin -p virtagent123 >/dev/null && virtagent --server http://127.0.0.1:8080 vm list")
         ck.check("暂无虚拟机" in cli or "NAME" in cli or '"vms"' in cli,
                  "%s: CLI login and vm list work" % label, cli)
-        tools = q.run("test -d /data && echo DATA_OK; test -x /usr/sbin/virtagent-install && virtagent-install --help | grep -q 'root-fs' && echo INSTALLER_OK; for t in sfdisk parted sgdisk gdisk fdisk mkfs.ext4 mkfs.xfs mkfs.btrfs mkfs.vfat lsblk blkid wipefs grub-install; do command -v $t >/dev/null 2>&1 || echo MISSING:$t; done; echo TOOLS_DONE", 60)
+        tools = q.run("test -d /data && echo DATA_OK; test -x /usr/sbin/virtagent-install && virtagent-install --help | grep -q 'root-fs' && virtagent-install --help | grep -q -- '--ssh-key-source' && echo INSTALLER_OK; for t in sfdisk parted sgdisk gdisk fdisk mkfs.ext4 mkfs.xfs mkfs.btrfs mkfs.vfat lsblk blkid wipefs grub-install nmcli ping curl; do command -v $t >/dev/null 2>&1 || echo MISSING:$t; done; echo TOOLS_DONE", 60)
         ck.check("DATA_OK" in tools and "INSTALLER_OK" in tools and "MISSING:" not in tools and "TOOLS_DONE" in tools,
-                 "%s: /data, custom installer and disk/filesystem tools present" % label, tools)
+                 "%s: /data, custom installer, disk/filesystem/network tools and nmcli present" % label, tools)
+        if expect_wifi:
+            wifi = q.run(
+                "for p in firmware-iwlwifi firmware-atheros firmware-realtek firmware-brcm80211 firmware-mediatek firmware-misc-nonfree firmware-libertas firmware-ti-connectivity firmware-zd1211 atmel-firmware wireless-regdb wpasupplicant iw rfkill; do "
+                "dpkg-query -W -f='${Status}' $p 2>/dev/null | grep -q 'install ok installed' || echo MISSING_PKG:$p; done; "
+                "for d in /lib/firmware/iwlwifi-*.ucode /lib/firmware/ath10k /lib/firmware/ath11k /lib/firmware/ath12k /lib/firmware/rtw88 /lib/firmware/rtw89 /lib/firmware/rtlwifi /lib/firmware/mediatek /lib/firmware/brcm /lib/firmware/mrvl /lib/firmware/regulatory.db; do "
+                "ls -d $d >/dev/null 2>&1 || echo MISSING_FW:$d; done; "
+                "for t in wpa_supplicant wpa_cli iw rfkill; do command -v $t >/dev/null 2>&1 || echo MISSING_TOOL:$t; done; "
+                "for m in iwlwifi mt7921e ath11k_pci rtw89_pci brcmfmac; do modinfo $m >/dev/null 2>&1 || echo MISSING_MOD:$m; done; "
+                "echo WIFI_DONE", 90)
+            ck.check("WIFI_DONE" in wifi and "MISSING_" not in wifi,
+                     "%s: WiFi release contains mainstream WiFi firmware, kernel modules and tools" % label, wifi)
+        else:
+            absent = q.run(
+                "for p in firmware-iwlwifi firmware-atheros firmware-realtek firmware-brcm80211 firmware-mediatek firmware-misc-nonfree firmware-libertas firmware-ti-connectivity firmware-zd1211 atmel-firmware wireless-regdb wpasupplicant iw rfkill; do "
+                "dpkg-query -W -f='${Status}' $p 2>/dev/null | grep -q 'install ok installed' && echo PRESENT_PKG:$p; done; "
+                "ls /lib/firmware/iwlwifi-*.ucode >/dev/null 2>&1 && echo PRESENT_FW:iwlwifi; "
+                "for t in wpa_supplicant wpa_cli iw rfkill; do command -v $t >/dev/null 2>&1 && echo PRESENT_TOOL:$t; done; "
+                "echo WIFI_STD_DONE", 60)
+            ck.check("WIFI_STD_DONE" in absent and "PRESENT_" not in absent,
+                     "%s: standard release excludes WiFi firmware and tools" % label, absent)
+        liveinst = q.run("systemctl is-active virtagent-install-tty1.service; systemctl show -p ConditionResult getty@tty1.service; systemctl is-active getty@tty1.service || true", 30)
+        live_lines = liveinst.strip().splitlines()
+        ck.check(len(live_lines) >= 3 and live_lines[0].strip() == "active" and
+                 any("ConditionResult=no" in x for x in live_lines) and live_lines[-1].strip() == "inactive",
+                 "%s: live ISO auto-starts installer on tty1 and suppresses getty@tty1" % label, liveinst)
         files = q.run(
             "echo filemgr-ok > /tmp/va-f.txt; "
             "curl -s -c /tmp/va.cookie -X POST http://127.0.0.1:8080/api/v1/auth/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"virtagent123\"}' >/dev/null; "
@@ -196,6 +221,7 @@ def main():
     ap.add_argument("--version", default=os.path.join(os.path.dirname(__file__), "..", "VERSION"))
     ap.add_argument("--skip-bios", action="store_true")
     ap.add_argument("--skip-uefi", action="store_true")
+    ap.add_argument("--wifi", action="store_true", help="expect the separate WiFi release (WiFi firmware/tools present)")
     args = ap.parse_args()
     iso = os.path.abspath(args.iso)
     if not os.path.isfile(iso):
@@ -204,9 +230,9 @@ def main():
     expect_version = open(args.version, encoding="utf-8").read().strip() if os.path.isfile(args.version) else "0.1.0"
     ck = Checker()
     if not args.skip_bios:
-        test_mode(iso, "bios", ck, expect_version)
+        test_mode(iso, "bios", ck, expect_version, args.wifi)
     if not args.skip_uefi:
-        test_mode(iso, "uefi", ck, expect_version)
+        test_mode(iso, "uefi", ck, expect_version, args.wifi)
     return ck.finish()
 
 

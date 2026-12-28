@@ -168,10 +168,12 @@ VM 对象：
   "diskSizeGiB":5,
   "imageId":"",
   "isoPath":"/data/debian.iso",
-  "network":"va-br0"
+  "network":"va-br0",
+  "pciDevices":["0000:01:00.0","0000:02:00.0"]
 }
 ```
 - `name`：`^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$`，唯一。
+- `pciDevices`（可选）：要直通给虚拟机的 PCI/PCIe 设备地址数组（`0000:01:00.0` 或 `01:00.0`，后端规范化为 `dddd:bb:ss.f`）。设备必须存在于 `GET /api/v1/pci` 的可直通列表中（不存在/PCI 桥/格式非法/重复选择会拒绝），且同一 PCI 设备不能已被其他虚拟机绑定。创建后 VM 对象保存 `pciDevices`，libvirt XML 为每个设备生成 `<hostdev mode='subsystem' type='pci' managed='yes'>` 与 source address；宿主机需开启 IOMMU/VFIO 才能成功启动。
 - `isoPath`（可选）：首次启动挂载的 ISO 镜像，必须位于受管文件根目录 `/data` 下（支持绝对 `/data/...` 或相对路径），扩展名 `.iso`，且不能是符号链接或指向 `/data` 之外；非法路径在创建任务中失败并返回“ISO 镜像无效”。创建后 VM 记录 `isoPath` 与 `isoFirstBoot:true`，libvirt 域 boot order 为 `cdrom` 优先、`hd` 次之。首次 `start` 成功后会立即把持久（inactive）域定义切换为 `hd` 优先、`cdrom` 次之并清除 `isoFirstBoot`，因此安装完成后的重启/再次启动从磁盘引导，同时 ISO 仍保持挂载，直到调用 `POST /vms/{id}/eject-iso`。
 - `GET /api/v1/isos` 返回 `{"root":"/data","isos":[{"name":"...","path":"/data/...","size":...,"modTime":"..."}]}`，列出 `/data` 下可用的 `.iso` 文件供 Web 创建表单选择。
 - 新建虚拟机默认 `vncShare: {"enabled":false,"port":0,"auth":"none","tls":false,"passwordSet":false}`。
@@ -212,7 +214,8 @@ Web 文件管理 API 的根目录默认为 `/data`（可由环境变量 `VIRTAGE
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/files?path=<相对目录>` | 列出目录：返回 `{"root":"/data","path":"","parent":"","entries":[{"name","path","isDir","isSymlink","size","modTime"}]}` |
+| GET | `/files?path=<相对目录>` | 列出目录：返回 `{"root":"/data","path":"","parent":"","entries":[{"name","path","isDir","isSymlink","size","modTime"}],"diskUsage":{"path":"/data","totalBytes":N,"usedBytes":N,"availableBytes":N,"usagePercent":P}}` |
+| GET | `/files/usage?path=<相对目录>` | 返回该目录所在文件系统的磁盘空间使用情况（`path/totalBytes/usedBytes/availableBytes/usagePercent`）；路径校验与文件列表一致 |
 | POST | `/files/upload?path=<相对目录>`（或 multipart 字段 `path`） | `multipart/form-data`，一个或多个 `file` 字段；同名普通文件以临时文件原子覆盖，目录/符号链接目标拒绝；返回 `201` + `{"uploaded":[...],"count":N,"path":"..."}` |
 | GET | `/files/download?path=<相对文件>` | 下载普通文件，返回 `Content-Disposition: attachment`，支持 Range；目录/符号链接拒绝 |
 | POST | `/files/mkdir` | `{"path":"sub/dir"}`，递归创建目录；已存在返回 `400` |
@@ -223,7 +226,7 @@ Web 文件管理 API 的根目录默认为 `/data`（可由环境变量 `VIRTAGE
 - 上传/新建/重命名/删除/下载均写入审计（`file.upload`、`file.mkdir`、`file.rename`、`file.delete`、`file.download`）。
 - 上传大小不设固定上限（受宿主机磁盘与网络限制），采用临时文件 + fsync + rename 原子落盘。
 - `/system/info` 的 `settings.fileRoot` 返回当前实际受管文件根目录。
-- 安装器多网卡配置通过 `virtagent-install` 完成（非 REST API）：`--net IFACE:dhcp|none|static,IP/CIDR[,GW[,DNS1;DNS2]]` 可重复；交互模式下逐网卡提示 DHCP 或静态配置。
+- 安装器网络/账号配置通过 `virtagent-install` 完成（非 REST API）：`--net IFACE:dhcp|none|static,IP/CIDR[,GW[,DNS1;DNS2]]` 可重复，`--primary-nic IFACE` 指定主网卡（写入 `/etc/virtagentos/primary-nic`，NetworkManager keyfile `route-metric` 100 优先于其他网卡 200）；交互模式下先选择主网卡再逐网卡提示 DHCP/静态/不配置；`--root-password`/`--root-password-file` 设置目标系统 root 密码（交互模式隐藏输入并二次确认），安装完成后默认自动重启（`--no-reboot` 可关闭）。
 
 ## 5. 网络
 
@@ -232,6 +235,23 @@ Web 文件管理 API 的根目录默认为 `/data`（可由环境变量 `VIRTAGE
 | GET | `/networks` | 返回 `bridges`、`interfaces`、`checks` |
 | POST | `/networks` | 创建/确保网桥：`{"name":"va-br1","cidr":"192.168.201.1/24"}` |
 | DELETE | `/networks/{name}` | 删除非默认且无成员绑定的网桥 |
+| GET | `/pci` | 列出可直通 PCI/PCIe 设备及 `iommuEnabled`/`vfioAvailable`（需认证） |
+
+`GET /pci` 响应示例：
+```json
+{
+  "devices":[
+    {"address":"0000:01:00.0","domain":"0000","bus":"01","slot":"00","function":"0",
+     "classCode":"0x030000","className":"VGA compatible controller (GPU)",
+     "vendorId":"0x10de","vendorName":"NVIDIA","deviceId":"0x2204",
+     "driver":"nvidia","iommuGroup":12,"bootVga":true}
+  ],
+  "iommuEnabled":true,
+  "vfioAvailable":true
+}
+```
+- 设备从 `VIRTAGENT_PCI_SYSFS`（默认 `/sys/bus/pci/devices`）扫描，PCI 桥（base class `0x06`）被过滤；`VFIOAvailable` 检查 `VIRTAGENT_VFIO_DEVICE`（默认 `/dev/vfio/vfio`）。
+- CLI：`virtagent pci list` 列出设备；`virtagent vm create --name N --pci 0000:01:00.0,0000:02:00.0` 绑定直通设备；`virtagent vm get N` 显示 PCI 直通地址。
 
 `GET /networks` 响应示例：
 ```json

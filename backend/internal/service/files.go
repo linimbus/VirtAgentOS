@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"virtagentos/internal/model"
@@ -45,6 +46,34 @@ func NewFileService(root string) *FileService {
 }
 
 func (s *FileService) Root() string { return s.root }
+
+// DiskUsage returns filesystem space usage for a managed directory. The path
+// is validated with the same symlink/traversal rules as other file operations.
+func (s *FileService) DiskUsage(rel string) (*model.DiskUsage, error) {
+	abs, clean, err := s.resolve(rel, true)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("%w: %q 不是目录", ErrInvalidFilePath, clean)
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(abs, &st); err != nil {
+		return nil, err
+	}
+	u := &model.DiskUsage{Path: abs}
+	u.TotalBytes = st.Blocks * uint64(st.Bsize)
+	u.AvailableBytes = st.Bavail * uint64(st.Bsize)
+	u.UsedBytes = (st.Blocks - st.Bfree) * uint64(st.Bsize)
+	if u.TotalBytes > 0 {
+		u.UsagePercent = float64(u.UsedBytes) * 100 / float64(u.TotalBytes)
+	}
+	return u, nil
+}
 
 // CleanRelative validates and normalises a client supplied relative path.
 // Absolute paths, backslashes, NUL bytes and any ".." segment are rejected.
@@ -175,7 +204,11 @@ func (s *FileService) List(rel string) (*model.FileListing, error) {
 			parent = ""
 		}
 	}
-	return &model.FileListing{Root: s.root, Path: clean, Parent: parent, Entries: entries}, nil
+	var usage *model.DiskUsage
+	if du, derr := s.DiskUsage(clean); derr == nil {
+		usage = du
+	}
+	return &model.FileListing{Root: s.root, Path: clean, Parent: parent, Entries: entries, DiskUsage: usage}, nil
 }
 
 // Mkdir creates a directory (including missing parents) under the root.

@@ -220,6 +220,13 @@ func (s *VMService) normalizeCreateRequest(req *model.CreateVMRequest) error {
 	if req.DiskSizeGiB < 1 || req.DiskSizeGiB > s.app.Cfg.MaxDiskSizeGiB {
 		return fmt.Errorf("磁盘容量必须在 1 到 %d GiB 之间", s.app.Cfg.MaxDiskSizeGiB)
 	}
+	if len(req.PCIDevices) > 0 {
+		normalized, err := s.app.PCI.Validate(req.PCIDevices)
+		if err != nil {
+			return err
+		}
+		req.PCIDevices = normalized
+	}
 	return nil
 }
 
@@ -261,6 +268,14 @@ func (s *VMService) Create(ctx context.Context, req model.CreateVMRequest, h *Ta
 		if existing.Name == req.Name {
 			s.mu.Unlock()
 			return nil, fmt.Errorf("虚拟机名称 %q 已存在", req.Name)
+		}
+		for _, wanted := range req.PCIDevices {
+			for _, used := range existing.PCIDevices {
+				if wanted == used {
+					s.mu.Unlock()
+					return nil, fmt.Errorf("PCI 设备 %s 已被虚拟机 %q 绑定，不能重复分配", wanted, existing.Name)
+				}
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -312,6 +327,7 @@ func (s *VMService) Create(ctx context.Context, req model.CreateVMRequest, h *Ta
 		ImageID:      imageID,
 		ISOPath:      isoPath,
 		ISOFirstBoot: isoPath != "",
+		PCIDevices:   append([]string(nil), req.PCIDevices...),
 		Network:      req.Network,
 		MAC:          mac,
 		TapName:      tap,
@@ -336,7 +352,7 @@ func (s *VMService) Create(ctx context.Context, req model.CreateVMRequest, h *Ta
 		cleanup()
 		return nil, fmt.Errorf("保存虚拟机配置失败: %w", err)
 	}
-	s.app.Events.Add("vm.created", "info", "vm", vm.ID, "创建虚拟机 "+vm.Name, fmt.Sprintf("vcpus=%d memory=%dMiB disk=%dGiB network=%s iso=%s", vm.VCPUs, vm.MemoryMiB, vm.DiskSizeGiB, vm.Network, vm.ISOPath))
+	s.app.Events.Add("vm.created", "info", "vm", vm.ID, "创建虚拟机 "+vm.Name, fmt.Sprintf("vcpus=%d memory=%dMiB disk=%dGiB network=%s iso=%s pci=%s", vm.VCPUs, vm.MemoryMiB, vm.DiskSizeGiB, vm.Network, vm.ISOPath, strings.Join(vm.PCIDevices, ",")))
 	h.Update(95, "虚拟机已创建: "+vm.Name)
 	return cp, nil
 }
@@ -360,6 +376,7 @@ func (s *VMService) domainSpecFor(vm *model.VM, bootISO bool) vmhost.DomainSpec 
 		VNCListen:      s.app.Cfg.VNCListen,
 		ISOPath:        vm.ISOPath,
 		BootISO:        bootISO && vm.ISOPath != "",
+		PCIDevices:     append([]string(nil), vm.PCIDevices...),
 	}
 }
 

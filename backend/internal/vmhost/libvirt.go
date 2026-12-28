@@ -15,6 +15,7 @@ import (
 	"github.com/digitalocean/go-libvirt/socket/dialers"
 
 	"virtagentos/internal/model"
+	"virtagentos/internal/util"
 )
 
 // Client is a reconnecting, mutex-protected libvirt RPC client.
@@ -256,6 +257,7 @@ type DomainSpec struct {
 	CloudInitISO   string
 	ISOPath        string
 	BootISO        bool
+	PCIDevices     []string
 }
 
 func esc(s string) string {
@@ -304,6 +306,19 @@ func BuildDomainXML(s DomainSpec) string {
       <readonly/>
     </disk>`, esc(s.ISOPath))
 	}
+	var pciHostdevs strings.Builder
+	for _, raw := range s.PCIDevices {
+		addr, err := util.ParsePCIAddress(raw)
+		if err != nil {
+			continue
+		}
+		fmt.Fprintf(&pciHostdevs, `
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x%04x' bus='0x%02x' slot='0x%02x' function='0x%x'/>
+      </source>
+    </hostdev>`, addr.Domain, addr.Bus, addr.Slot, addr.Function)
+	}
 	return fmt.Sprintf(`<domain type='%s'>
   <name>%s</name>
   <uuid>%s</uuid>
@@ -344,9 +359,9 @@ func BuildDomainXML(s DomainSpec) string {
     <memballoon model='virtio'/>
     <rng model='virtio'>
       <backend model='random'>/dev/urandom</backend>
-    </rng>
+    </rng>%s
   </devices>
-</domain>`, esc(domainType), esc(s.Name), esc(s.UUID), s.MemoryMiB, s.MemoryMiB, s.VCPUs, bootLines, cpuLine, esc(s.DiskPath), isoDisk, iface, esc(s.SerialLog), esc(listen))
+</domain>`, esc(domainType), esc(s.Name), esc(s.UUID), s.MemoryMiB, s.MemoryMiB, s.VCPUs, bootLines, cpuLine, esc(s.DiskPath), isoDisk, iface, esc(s.SerialLog), esc(listen), pciHostdevs.String())
 }
 
 func (c *Client) Define(xmlDesc string) error {

@@ -111,6 +111,7 @@ try {
   await evalJS(`location.hash = '#/vms/new'`);
   (await waitFor(`!!document.getElementById('create-form')`)) ? ok('VM create form renders') : bad('VM create form renders');
   (await waitFor(`!!document.getElementById('f-iso')`)) ? ok('VM create form offers first-boot ISO selector') : bad('VM create form missing ISO selector');
+  (await waitFor(`!!document.getElementById('pci-section')`)) ? ok('VM create form renders PCI passthrough selector') : bad('VM create form missing PCI passthrough selector');
   await sleep(300);
   await evalJS(`(() => {
     document.getElementById('f-name').value = ${JSON.stringify(VM_NAME)};
@@ -287,6 +288,12 @@ try {
   (await bodyHas('文件管理')) ? ok('Files page renders') : bad('Files page renders');
   (await waitFor(`!!document.getElementById('files-upload-form') && !!document.getElementById('files-mkdir-form') && !!document.getElementById('files-list')`))
     ? ok('Files page renders upload, mkdir controls and listing') : bad('Files page controls did not render');
+  const filesUsageOk = await waitFor(`(() => {
+    const p = document.getElementById('files-usage-pct');
+    const d = document.getElementById('files-usage-detail');
+    return !!(p && /%/.test(p.innerText) && d && /已用/.test(d.innerText));
+  })()`, 10000);
+  filesUsageOk ? ok('Files page displays directory disk usage percentage and details') : bad('Files page disk usage display missing');
   const FILE_FOLDER = 'webui-files-' + Date.now().toString(36);
   await evalJS(`(() => {
     const el = document.getElementById('files-mkdir-name');

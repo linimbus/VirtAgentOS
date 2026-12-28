@@ -404,12 +404,18 @@
   }
 
   async function viewVMCreate() {
-    let images = [], nets = [], isos = [];
+    let images = [], nets = [], isos = [], pciDevices = [];
+    let pciMeta = { iommuEnabled: false, vfioAvailable: false };
     try {
-      const [imgData, netData, isoData] = await Promise.all([api('/images'), api('/networks'), api('/isos')]);
+      const [imgData, netData, isoData, pciData] = await Promise.all([
+        api('/images'), api('/networks'), api('/isos'),
+        api('/pci').catch(() => ({ devices: [], iommuEnabled: false, vfioAvailable: false })),
+      ]);
       images = imgData.images || [];
       nets = (netData.bridges || []).filter((b) => b.managed);
       isos = isoData.isos || [];
+      pciDevices = pciData.devices || [];
+      pciMeta = { iommuEnabled: !!pciData.iommuEnabled, vfioAvailable: !!pciData.vfioAvailable };
     } catch (e) {
       renderShell('vms', '创建虚拟机', `<div class="card"><div class="form-error">${esc(e.message)}</div></div>`);
       return;
@@ -417,9 +423,17 @@
     const netOpts = nets.length ? nets : [{ name: 'va-br0' }];
     const wantedISO = state.pendingISO || '';
     state.pendingISO = null;
+    const pciHtml = pciDevices.length
+      ? `<div class="pci-list">${pciDevices.map((d) => `<label class="pci-item">
+          <input type="checkbox" name="f-pci" value="${esc(d.address)}" />
+          <span><strong class="mono">${esc(d.address)}</strong> · ${esc(d.className || 'PCI device')}
+            <span class="small muted">${d.vendorName ? ' · ' + esc(d.vendorName) : ''} (${esc(d.vendorId || '')}:${esc(d.deviceId || '')})${d.driver ? ' · 驱动 ' + esc(d.driver) : ''}${d.iommuGroup ? ' · IOMMU 组 ' + d.iommuGroup : ''}${d.bootVga ? ' · 主显示 GPU' : ''}</span>
+          </span>
+        </label>`).join('')}</div>`
+      : '<div class="small muted pci-empty">未检测到可直通的 PCIe 设备（宿主机需暴露 /sys/bus/pci/devices）</div>';
     renderShell('vms', '创建虚拟机', `
       <div class="page-head">
-        <div><h1>创建虚拟机</h1><p>配置 CPU、内存、磁盘、基础镜像和网络，提交后由异步任务完成创建</p></div>
+        <div><h1>创建虚拟机</h1><p>配置 CPU、内存、磁盘、基础镜像、网络和 PCIe 直通设备，提交后由异步任务完成创建</p></div>
         <div class="actions"><button class="btn" onclick="go('#/vms')">返回列表</button></div>
       </div>
       <div class="card" style="max-width:920px">
@@ -466,6 +480,15 @@
               </select>
               <span class="hint">选择后虚拟机首次启动优先从光驱引导，启动后自动切换为磁盘优先；ISO 文件需位于 <span class="mono">/data</span> 目录（可在 <a href="#/files">文件管理</a> 上传 .iso 文件）。</span>
             </div>
+            <div class="field field-full" id="pci-section">
+              <label>PCIe 设备直通（可选，多选）</label>
+              <div class="small muted mb-8">宿主机 IOMMU:
+                <span class="badge ${pciMeta.iommuEnabled ? 'badge-running' : 'badge-warning'}">${pciMeta.iommuEnabled ? '已检测到' : '未检测到'}</span>
+                · VFIO: <span class="badge ${pciMeta.vfioAvailable ? 'badge-running' : 'badge-warning'}">${pciMeta.vfioAvailable ? '可用' : '不可用'}</span>
+              </div>
+              ${pciHtml}
+              <span class="hint">可绑定 GPU、网卡、NVMe/SSD 等 PCI/PCIe 设备；需宿主机开启 IOMMU（Intel VT-d / AMD-Vi）并启用 VFIO。同一 IOMMU 组内的设备建议一并勾选，同一设备不能同时分配给多台虚拟机。</span>
+            </div>
             <div class="field">
               <label>显示与访问</label>
               <input value="VNC 自动分配端口 · Web VNC 控制台（virtagent 代理）" disabled />
@@ -498,6 +521,7 @@
         imageId: document.getElementById('f-image').value,
         isoPath: document.getElementById('f-iso').value,
         network: document.getElementById('f-net').value,
+        pciDevices: Array.from(document.querySelectorAll('input[name="f-pci"]:checked')).map((el) => el.value),
       };
       btn.disabled = true; prog.style.display = 'block';
       try {
@@ -861,6 +885,7 @@
           <div class="k">磁盘路径</div><div class="mono small">${esc(vm.diskPath)}</div>
           <div class="k">基础镜像</div><div>${vm.imageId ? `<span class="mono small">${esc(vm.imageId)}</span>` : '<span class="muted">无（空白磁盘）</span>'}</div>
           <div class="k">ISO 镜像</div><div>${vm.isoPath ? `<span class="mono small">${esc(vm.isoPath)}</span>${vm.isoFirstBoot ? ' <span class="badge badge-info">首次启动优先光驱</span>' : ' <span class="badge badge-stopped">磁盘优先</span>'}` : '<span class="muted">未挂载</span>'}</div>
+          <div class="k">PCIe 直通</div><div>${(vm.pciDevices && vm.pciDevices.length) ? vm.pciDevices.map((a) => `<span class="badge badge-info mono">${esc(a)}</span>`).join(' ') : '<span class="muted">无</span>'}</div>
           <div class="k">桥接网络</div><div>${esc(vm.network)}</div>
           <div class="k">MAC / TAP</div><div class="mono small">${esc(vm.mac)} / ${esc(vm.tapName)}</div>
           <div class="k">串口日志</div><div class="mono small">${esc(vm.serialLog)}</div>
@@ -984,6 +1009,14 @@
           <span class="small muted">ISO 镜像（.iso）会出现在创建虚拟机的“首次启动 ISO 镜像”列表中</span>
         </div>
       </div>
+      <div class="card" id="files-usage-card">
+        <div class="card-title"><span>目录所在磁盘空间使用率</span><span class="small muted" id="files-usage-title"></span></div>
+        <div class="bar-row">
+          <div class="progress" id="files-usage-progress"><div id="files-usage-bar" style="width:0%"></div></div>
+          <strong class="small" id="files-usage-pct">-</strong>
+        </div>
+        <div class="small muted mt-8" id="files-usage-detail">加载中…</div>
+      </div>
       <div class="card">
         <div class="card-title"><span>目录内容</span><span class="small muted" id="files-count"></span></div>
         <div class="row mb-16" id="files-breadcrumb"></div>
@@ -1014,6 +1047,25 @@
         state.filesRoot = data.root || '/data';
         const countEl = document.getElementById('files-count');
         if (countEl) countEl.textContent = entries.length + ' 项 · 根目录 ' + state.filesRoot;
+        const usageTitle = document.getElementById('files-usage-title');
+        const usageDetail = document.getElementById('files-usage-detail');
+        const usageBar = document.getElementById('files-usage-bar');
+        const usagePct = document.getElementById('files-usage-pct');
+        const usageProgress = document.getElementById('files-usage-progress');
+        const du = data.diskUsage;
+        if (usageTitle) usageTitle.textContent = '/data' + (currentPath ? '/' + currentPath : '/');
+        if (du && du.totalBytes) {
+          const pct = Math.max(0, Math.min(100, Number(du.usagePercent) || 0));
+          if (usageBar) usageBar.style.width = pct.toFixed(1) + '%';
+          if (usageProgress) usageProgress.className = 'progress' + (pct >= 95 ? ' danger' : pct >= 80 ? ' warn' : '');
+          if (usagePct) usagePct.textContent = pct.toFixed(1) + '%';
+          if (usageDetail) usageDetail.textContent = '已用 ' + fmtBytes(du.usedBytes) + ' / 总计 ' + fmtBytes(du.totalBytes) + ' · 可用 ' + fmtBytes(du.availableBytes);
+        } else {
+          if (usageBar) usageBar.style.width = '0%';
+          if (usageProgress) usageProgress.className = 'progress';
+          if (usagePct) usagePct.textContent = '-';
+          if (usageDetail) usageDetail.textContent = '无法读取该目录的磁盘空间信息';
+        }
         if (!entries.length) {
           el.innerHTML = '<div class="empty">当前目录为空，可上传文件或新建目录。</div>';
           return;

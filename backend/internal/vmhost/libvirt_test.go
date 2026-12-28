@@ -47,3 +47,30 @@ func TestBuildDomainXMLISOFirstBoot(t *testing.T) {
 		t.Fatalf("disk-only VM should have a single boot entry:\n%s", xml3)
 	}
 }
+
+func TestBuildDomainXMLPCIHostdev(t *testing.T) {
+	spec := DomainSpec{
+		Name: "pci-vm", UUID: "22222222-2222-2222-2222-222222222222",
+		VCPUs: 2, MemoryMiB: 1024, DiskPath: "/var/lib/virtagentos/disks/x.qcow2",
+		SerialLog: "/var/lib/virtagentos/serial/x.log", Accel: "qemu",
+		VNCListen:  "127.0.0.1",
+		PCIDevices: []string{"0000:01:00.0", "0000:02:00.1"},
+	}
+	xml := BuildDomainXML(spec)
+	if strings.Count(xml, "<hostdev mode='subsystem' type='pci' managed='yes'>") != 2 {
+		t.Fatalf("expected two PCI hostdev entries:\n%s", xml)
+	}
+	for _, want := range []string{
+		"<address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>",
+		"<address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>",
+	} {
+		if !strings.Contains(xml, want) {
+			t.Fatalf("missing hostdev address %q:\n%s", want, xml)
+		}
+	}
+	withInvalid := spec
+	withInvalid.PCIDevices = []string{"not-a-pci-address"}
+	if strings.Contains(BuildDomainXML(withInvalid), "<hostdev") {
+		t.Fatalf("invalid PCI address should be skipped in XML")
+	}
+}

@@ -150,6 +150,40 @@ func TestFileServiceRejectsSymlinkEscape(t *testing.T) {
 	}
 }
 
+func TestFileServiceDiskUsage(t *testing.T) {
+	s, root := newTestFiles(t)
+	usage, err := s.DiskUsage("")
+	if err != nil {
+		t.Fatalf("root disk usage: %v", err)
+	}
+	if usage.TotalBytes == 0 || usage.UsedBytes > usage.TotalBytes || usage.AvailableBytes > usage.TotalBytes || usage.UsagePercent < 0 || usage.UsagePercent > 100 {
+		t.Fatalf("unexpected root disk usage: %+v", usage)
+	}
+	if usage.Path != root {
+		t.Fatalf("usage path=%q want %q", usage.Path, root)
+	}
+	sub, err := s.DiskUsage("docs")
+	if err != nil {
+		t.Fatalf("subdir disk usage: %v", err)
+	}
+	if sub.TotalBytes != usage.TotalBytes {
+		t.Fatalf("subdir total=%d want %d", sub.TotalBytes, usage.TotalBytes)
+	}
+	list, err := s.List("docs")
+	if err != nil || list.DiskUsage == nil || list.DiskUsage.TotalBytes == 0 {
+		t.Fatalf("listing should include disk usage: list=%+v err=%v", list, err)
+	}
+	if _, err := s.DiskUsage("../"); !errors.Is(err, ErrInvalidFilePath) {
+		t.Fatalf("traversal disk usage err=%v, want ErrInvalidFilePath", err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(root, "escape-usage")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DiskUsage("escape-usage"); !errors.Is(err, ErrForbiddenFilePath) {
+		t.Fatalf("symlink disk usage err=%v, want ErrForbiddenFilePath", err)
+	}
+}
+
 func TestFileServiceValidation(t *testing.T) {
 	s, _ := newTestFiles(t)
 	if _, err := s.List("../"); !errors.Is(err, ErrInvalidFilePath) {

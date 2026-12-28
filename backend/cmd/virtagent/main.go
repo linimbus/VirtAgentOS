@@ -50,7 +50,7 @@ func usage() {
 
 虚拟机:
   vm list | ls                    列出虚拟机
-  vm create --name N [--vcpus 1] [--memory 512] [--disk 5G] [--image ID] [--iso /data/x.iso] [--network va-br0] [--desc D]
+  vm create --name N [--vcpus 1] [--memory 512] [--disk 5G] [--image ID] [--iso /data/x.iso] [--network va-br0] [--pci 0000:01:00.0,...] [--desc D]
   vm get <名称|ID>                查看虚拟机详情
   vm start|stop|force-stop|reboot|restart <名称|ID>
   vm eject-iso <名称|ID>          弹出虚拟机挂载的 ISO 镜像
@@ -70,6 +70,9 @@ func usage() {
   network list                    查看网桥、接口与连通性检查
   network create --name <名称> --cidr <网关CIDR>
   network delete <名称>
+
+PCI 直通:
+  pci list                        列出可直通 PCI/PCIe 设备（GPU/网卡/存储等）
 
 任务与系统:
   task list | get <ID> | cancel <ID>
@@ -127,6 +130,8 @@ func run(args []string) int {
 		err = cmdImage(c, rest)
 	case "network", "net":
 		err = cmdNetwork(c, rest)
+	case "pci":
+		err = cmdPCI(c, rest)
 	case "task", "tasks":
 		err = cmdTask(c, rest)
 	case "system", "sys":
@@ -440,8 +445,8 @@ func printVMDetail(vm model.VM) {
 	if vm.StateReason != "" {
 		fmt.Printf(" (%s)", vm.StateReason)
 	}
-	fmt.Printf("\n描述:       %s\nvCPU:       %d\n内存:       %d MiB\n磁盘:       %d GiB (%s)\n基础镜像:   %s\nISO 镜像:   %s\n网络:       %s\nMAC/TAP:    %s / %s\nVNC 端口:   %d\n创建时间:   %s\n",
-		vm.Description, vm.VCPUs, vm.MemoryMiB, vm.DiskSizeGiB, vm.DiskPath, orDash(vm.ImageID), orDash(vm.ISOPath), vm.Network, vm.MAC, vm.TapName, vm.VNCPort,
+	fmt.Printf("\n描述:       %s\nvCPU:       %d\n内存:       %d MiB\n磁盘:       %d GiB (%s)\n基础镜像:   %s\nISO 镜像:   %s\nPCI 直通:   %s\n网络:       %s\nMAC/TAP:    %s / %s\nVNC 端口:   %d\n创建时间:   %s\n",
+		vm.Description, vm.VCPUs, vm.MemoryMiB, vm.DiskSizeGiB, vm.DiskPath, orDash(vm.ImageID), orDash(vm.ISOPath), orDash(strings.Join(vm.PCIDevices, ", ")), vm.Network, vm.MAC, vm.TapName, vm.VNCPort,
 		vm.CreatedAt.Format("2006-01-02 15:04:05"))
 	if rt != "" {
 		fmt.Println("运行时:    " + rt)
@@ -458,6 +463,36 @@ func orDash(s string) string {
 	return s
 }
 
+func cmdPCI(c *agentclient.Client, args []string) error {
+	if len(args) != 1 || args[0] != "list" {
+		return fmt.Errorf("用法: virtagent pci list")
+	}
+	var info model.PCIInfo
+	if err := c.DoJSON(http.MethodGet, "/pci", nil, &info); err != nil {
+		return err
+	}
+	if g.jsonOut {
+		printJSON(info)
+		return nil
+	}
+	fmt.Printf("IOMMU 已启用: %v · VFIO 设备可用: %v\n", info.IOMMUEnabled, info.VFIOAvailable)
+	if len(info.Devices) == 0 {
+		fmt.Println("暂无可直通的 PCI/PCIe 设备")
+		return nil
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "ADDRESS\tCLASS\tVENDOR:DEVICE\tDRIVER\tIOMMU\tBOOT-VGA")
+	for _, d := range info.Devices {
+		group := "-"
+		if d.IOMMUGroup > 0 {
+			group = strconv.Itoa(d.IOMMUGroup)
+		}
+		vendor := orDash(d.VendorName)
+		fmt.Fprintf(w, "%s\t%s\t%s (%s:%s)\t%s\t%s\t%v\n", d.Address, d.ClassName, vendor, d.VendorID, d.DeviceID, orDash(d.Driver), group, d.BootVGA)
+	}
+	return w.Flush()
+}
+
 func cmdVMCreate(c *agentclient.Client, args []string) error {
 	fs := newFlagSet("vm create")
 	name := fs.String("name", "", "虚拟机名称 (必填)")
@@ -468,6 +503,7 @@ func cmdVMCreate(c *agentclient.Client, args []string) error {
 	image := fs.String("image", "", "基础镜像 ID 或名称")
 	iso := fs.String("iso", "", "首次启动挂载的 ISO 路径（位于 /data 下）")
 	network := fs.String("network", "", "桥接网络名称")
+	pci := fs.String("pci", "", "PCIe 直通设备地址，逗号分隔（如 0000:01:00.0,0000:02:00.0）")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -478,9 +514,16 @@ func cmdVMCreate(c *agentclient.Client, args []string) error {
 	if err != nil {
 		return fmt.Errorf("无效磁盘容量 %q: %w", *disk, err)
 	}
+	pciDevices := []string{}
+	for _, part := range strings.Split(*pci, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			pciDevices = append(pciDevices, s)
+		}
+	}
 	req := model.CreateVMRequest{
 		Name: *name, Description: *desc, VCPUs: *vcpus, MemoryMiB: *memory,
 		DiskSizeGiB: diskGiB, ImageID: *image, ISOPath: *iso, Network: *network,
+		PCIDevices: pciDevices,
 	}
 	var accepted struct {
 		TaskID string     `json:"taskId"`

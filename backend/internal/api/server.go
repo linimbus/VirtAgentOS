@@ -82,6 +82,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/vms/{id}/eject-iso", s.auth(s.handleVMEjectISO))
 
 	m.HandleFunc("GET /api/v1/files", s.auth(s.handleFileList))
+	m.HandleFunc("GET /api/v1/files/usage", s.auth(s.handleFileUsage))
 	m.HandleFunc("POST /api/v1/files/upload", s.auth(s.handleFileUpload))
 	m.HandleFunc("GET /api/v1/files/download", s.auth(s.handleFileDownload))
 	m.HandleFunc("POST /api/v1/files/mkdir", s.auth(s.handleFileMkdir))
@@ -98,6 +99,8 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/networks", s.auth(s.handleNetworkList))
 	m.HandleFunc("POST /api/v1/networks", s.auth(s.handleNetworkCreate))
 	m.HandleFunc("DELETE /api/v1/networks/{name}", s.auth(s.handleNetworkDelete))
+
+	m.HandleFunc("GET /api/v1/pci", s.auth(s.handlePCIList))
 
 	m.HandleFunc("GET /api/v1/tasks", s.auth(s.handleTaskList))
 	m.HandleFunc("GET /api/v1/tasks/{id}", s.auth(s.handleTaskGet))
@@ -290,6 +293,15 @@ func (s *Server) handleStorage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.app.StorageUsage())
 }
 
+func (s *Server) handlePCIList(w http.ResponseWriter, r *http.Request) {
+	info, err := s.app.PCI.Info()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "pci_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
 // ---------- VMs ----------
 
 func (s *Server) handleVMList(w http.ResponseWriter, r *http.Request) {
@@ -445,6 +457,15 @@ func (s *Server) handleFileList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, listing)
+}
+
+func (s *Server) handleFileUsage(w http.ResponseWriter, r *http.Request) {
+	usage, err := s.app.Files.DiskUsage(r.URL.Query().Get("path"))
+	if err != nil {
+		writeFileError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, usage)
 }
 
 func (s *Server) handleFileMkdir(w http.ResponseWriter, r *http.Request) {

@@ -2,26 +2,48 @@
 # Build a persistent Debian 13 (Trixie) amd64 disk image (qcow2) from the
 # rootfs produced by scripts/debian-build.sh, with BIOS GRUB + UEFI ESP boot.
 # Apt updates persist across reboots.
+# Standard output: artifacts/debian/virtagentos-debian-<ver>-amd64.qcow2
+# WiFi output:     artifacts/debian-wifi/virtagentos-debian-<ver>-amd64-wifi.qcow2
 #
 # Usage: bash scripts/debian-build-disk.sh [--size-mb 3072] [--run-build]
+#                                          [--wifi|--variant standard|wifi]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="$(cat "$ROOT/VERSION" 2>/dev/null || echo 0.1.0)"
-BUILD_DIR="$ROOT/build/debian"
-ROOTFS="$BUILD_DIR/rootfs"
-OUT_DIR="$ROOT/artifacts/debian"
 SIZE_MB="${DEBIAN_DISK_SIZE_MB:-3072}"
+VARIANT="${VIRTAGENT_DEBIAN_VARIANT:-standard}"
 RUN_BUILD=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --size-mb) SIZE_MB="$2"; shift 2 ;;
     --run-build) RUN_BUILD=1; shift ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    --wifi) VARIANT=wifi; shift ;;
+    --variant) [ $# -ge 2 ] || { echo "--variant requires standard or wifi" >&2; exit 2; }; VARIANT="$2"; shift 2 ;;
+    --variant=*) VARIANT="${1#*=}"; shift ;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
 done
+
+case "$VARIANT" in
+  wifi)
+    BUILD_DIR="$ROOT/build/debian-wifi"
+    OUT_DIR="$ROOT/artifacts/debian-wifi"
+    VARIANT_SUFFIX="-wifi"
+    ;;
+  standard)
+    BUILD_DIR="$ROOT/build/debian"
+    OUT_DIR="$ROOT/artifacts/debian"
+    VARIANT_SUFFIX=""
+    ;;
+  *)
+    echo "未知变体: $VARIANT（可选 standard 或 wifi）" >&2
+    exit 2
+    ;;
+esac
+ROOTFS="$BUILD_DIR/rootfs"
 
 for t in sgdisk losetup mkfs.vfat mkfs.ext4 blkid mount chroot qemu-img sha256sum; do
   command -v "$t" >/dev/null 2>&1 || { echo "缺少工具: $t" >&2; exit 1; }
@@ -29,9 +51,13 @@ done
 
 if [ ! -d "$ROOTFS" ] || [ ! -f "$ROOTFS/.virtagentos-debian-rootfs" ]; then
   if [ "$RUN_BUILD" = "1" ]; then
-    bash "$ROOT/scripts/debian-build.sh" --clean
+    if [ "$VARIANT" = "wifi" ]; then
+      bash "$ROOT/scripts/debian-build.sh" --wifi --clean
+    else
+      bash "$ROOT/scripts/debian-build.sh" --clean
+    fi
   else
-    echo "未找到 Debian rootfs: $ROOTFS（请先运行 bash scripts/debian-build.sh --clean，或加 --run-build）" >&2
+    echo "未找到 Debian rootfs ($VARIANT): $ROOTFS（请先运行 bash scripts/debian-build.sh --clean$([ "$VARIANT" = "wifi" ] && echo " --wifi")，或加 --run-build）" >&2
     exit 1
   fi
 fi
@@ -69,6 +95,13 @@ cleanup() {
 trap cleanup EXIT
 
 P1="${LOOP}p1"; P2="${LOOP}p2"; P3="${LOOP}p3"
+parts_ok=0
+for i in $(seq 1 20); do
+  if [ -b "$P1" ] && [ -b "$P2" ] && [ -b "$P3" ]; then parts_ok=1; break; fi
+  command -v partprobe >/dev/null 2>&1 && partprobe "$LOOP" >/dev/null 2>&1 || true
+  command -v udevadm >/dev/null 2>&1 && udevadm settle >/dev/null 2>&1 || true
+  sleep 0.5
+done
 for p in "$P1" "$P2" "$P3"; do [ -b "$p" ] || { echo "分区设备不存在: $p" >&2; exit 1; }; done
 mkfs.vfat -F 32 -n VIRTAGTOS "$P2" >/dev/null
 mkfs.ext4 -F -q -L virtagentos-root "$P3"
@@ -126,7 +159,7 @@ losetup -d "$LOOP"
 LOOP=""
 
 echo "== converting raw disk to compressed qcow2 =="
-QCOW="$OUT_DIR/virtagentos-debian-${VERSION}-amd64.qcow2"
+QCOW="$OUT_DIR/virtagentos-debian-${VERSION}-amd64${VARIANT_SUFFIX}.qcow2"
 rm -f "$QCOW"
 qemu-img convert -f raw -O qcow2 -c "$RAW" "$QCOW"
 rm -f "$RAW"
@@ -137,6 +170,7 @@ cat > "$OUT_DIR/disk-manifest.txt" <<EOF
 VirtAgentOS Debian 13.8 (Trixie) amd64 persistent disk image
 Built: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 Version: ${VERSION}
+Variant: ${VARIANT}
 Base: Debian 13 Trixie minimal + Linux ${KVER}
 Disk: GPT (1 MiB BIOS boot + 64 MiB EFI System Partition + ext4 root label virtagentos-root)
 Boot: BIOS GRUB i386-pc + UEFI GRUB x86_64-efi (grub.cfg root=UUID=${ROOT_UUID})
@@ -147,5 +181,5 @@ EOF
   grep -v '^Disk image:' "$OUT_DIR/release-manifest.txt" 2>/dev/null || true
   echo "Disk image: ${QCOW}  size=${QCOW_SIZE} bytes  sha256=${QCOW_SHA}"
 } > "$OUT_DIR/release-manifest.tmp" && mv -f "$OUT_DIR/release-manifest.tmp" "$OUT_DIR/release-manifest.txt"
-echo "== Debian persistent disk build complete =="
+echo "== Debian persistent disk build complete (${VARIANT}) =="
 cat "$OUT_DIR/disk-manifest.txt"

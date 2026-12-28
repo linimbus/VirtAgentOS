@@ -1,24 +1,24 @@
 #!/bin/bash
 # Build a Debian 13 (Trixie) amd64 minimal live system for VirtAgentOS.
-# Outputs go to artifacts/debian/.
+# Standard outputs go to artifacts/debian/ (no WiFi firmware/tools).
+# WiFi variant outputs go to artifacts/debian-wifi/ using debian/packages-wifi.txt.
 #
 # Requirements on the build host (Ubuntu/WSL or Debian):
 #   mmdebstrap squashfs-tools xorriso isolinux syslinux-common dosfstools mtools
 #   grub-efi-amd64-bin grub-pc-bin dpkg-dev apt-utils gzip
 # Usage:
-#   bash scripts/debian-build.sh [--clean] [--mirror URL] [--security-mirror URL]
+#   bash scripts/debian-build.sh [--clean] [--wifi|--variant standard|wifi]
+#                                 [--mirror URL] [--security-mirror URL]
 #                                 [--apt-repo-url URL] [--skip-rootfs-rebuild]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="$(cat "$ROOT/VERSION" 2>/dev/null || echo 0.1.0)"
-BUILD_DIR="$ROOT/build/debian"
-ROOTFS="$BUILD_DIR/rootfs"
-OUT_DIR="$ROOT/artifacts/debian"
 LOG_DIR="$ROOT/logs"
 MIRROR="${VIRTAGENT_DEBIAN_MIRROR:-http://mirrors.aliyun.com/debian}"
 SECURITY_MIRROR="${VIRTAGENT_DEBIAN_SECURITY_MIRROR:-http://mirrors.aliyun.com/debian-security}"
 APT_REPO_URL="${VIRTAGENT_APT_REPO_URL:-}"
+VARIANT="${VIRTAGENT_DEBIAN_VARIANT:-standard}"
 CLEAN=0
 SKIP_ROOTFS=0
 
@@ -26,13 +26,36 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --clean) CLEAN=1; shift ;;
     --skip-rootfs-rebuild) SKIP_ROOTFS=1; shift ;;
+    --wifi) VARIANT=wifi; shift ;;
+    --variant) [ $# -ge 2 ] || { echo "--variant requires standard or wifi" >&2; exit 2; }; VARIANT="$2"; shift 2 ;;
+    --variant=*) VARIANT="${1#*=}"; shift ;;
     --mirror) MIRROR="$2"; shift 2 ;;
     --security-mirror) SECURITY_MIRROR="$2"; shift 2 ;;
     --apt-repo-url) APT_REPO_URL="$2"; shift 2 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
 done
+
+case "$VARIANT" in
+  wifi)
+    BUILD_DIR="$ROOT/build/debian-wifi"
+    OUT_DIR="$ROOT/artifacts/debian-wifi"
+    VARIANT_SUFFIX="-wifi"
+    PACKAGES_EXTRA="$ROOT/debian/packages-wifi.txt"
+    ;;
+  standard)
+    BUILD_DIR="$ROOT/build/debian"
+    OUT_DIR="$ROOT/artifacts/debian"
+    VARIANT_SUFFIX=""
+    PACKAGES_EXTRA=""
+    ;;
+  *)
+    echo "未知变体: $VARIANT（可选 standard 或 wifi）" >&2
+    exit 2
+    ;;
+esac
+ROOTFS="$BUILD_DIR/rootfs"
 
 mkdir -p "$BUILD_DIR" "$OUT_DIR" "$LOG_DIR"
 
@@ -81,7 +104,7 @@ Section: admin
 Priority: optional
 Architecture: amd64
 Maintainer: VirtAgentOS <virtagentos@local>
-Depends: libvirt-daemon-system, libvirt-clients, qemu-system-x86, qemu-utils, iproute2, bridge-utils, jq, unzip, curl, ca-certificates, systemd, parted, gdisk, xfsprogs, btrfs-progs, dosfstools, e2fsprogs, util-linux, fdisk, grub-efi-amd64-bin, grub-pc-bin, grub2-common
+Depends: libvirt-daemon-system, libvirt-clients, qemu-system-x86, qemu-utils, iproute2, iputils-ping, bridge-utils, jq, unzip, curl, ca-certificates, systemd, parted, gdisk, xfsprogs, btrfs-progs, dosfstools, e2fsprogs, util-linux, fdisk, grub-efi-amd64-bin, grub-pc-bin, grub2-common
 Description: VirtAgentOS management daemon, CLI and Web console
  VirtAgentOS virtualization management platform (virtagentd, virtagent CLI,
  Web console, VNC proxy and update helpers) packaged for Debian 13.
@@ -132,8 +155,12 @@ if [ ! -f "$ROOTFS/.virtagentos-debian-rootfs" ]; then
     echo "reusing existing rootfs $ROOTFS"
   else
     rm -rf "$ROOTFS"
-    PKGS="$(grep -vE '^\s*(#|$)' "$ROOT/debian/packages.txt" | tr '\n' ',' | sed 's/,$//')"
-    echo "mmdebstrap trixie amd64 -> $ROOTFS (mirror=$MIRROR)"
+    PKG_LINES="$(grep -vE '^\s*(#|$)' "$ROOT/debian/packages.txt")"
+    if [ -n "$PACKAGES_EXTRA" ] && [ -f "$PACKAGES_EXTRA" ]; then
+      PKG_LINES="${PKG_LINES}"$'\n'"$(grep -vE '^\s*(#|$)' "$PACKAGES_EXTRA")"
+    fi
+    PKGS="$(printf '%s\n' "$PKG_LINES" | tr '\n' ',' | sed 's/,$//')"
+    echo "mmdebstrap trixie amd64 -> $ROOTFS (mirror=$MIRROR, variant=$VARIANT)"
     if ! mmdebstrap \
       --variant=minbase \
       --architectures=amd64 \
@@ -199,7 +226,7 @@ mcopy -i "$EFI_IMG" "$BOOTX64" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$EFI_IMG" "$ROOT/debian/grub-efi.cfg" ::/EFI/BOOT/grub.cfg
 cp -f "$EFI_IMG" "$ISO_TREE/boot/fat.efi"
 
-ISO="$OUT_DIR/virtagentos-debian-${VERSION}-amd64.iso"
+ISO="$OUT_DIR/virtagentos-debian-${VERSION}-amd64${VARIANT_SUFFIX}.iso"
 ISO_TMP="$ISO.tmp"
 rm -f "$ISO_TMP"
 xorriso -as mkisofs -J -R -V VIRTAGENTOS \
@@ -214,19 +241,27 @@ mv -f "$ISO_TMP" "$ISO"
 sha256sum "$ISO" > "$ISO.sha256"
 ISO_SHA="$(sha256sum "$ISO" | awk '{print $1}')"
 ISO_SIZE="$(stat -c %s "$ISO")"
-cat > "$OUT_DIR/release-manifest.txt" <<EOF
-VirtAgentOS Debian 13.8 (Trixie) amd64 build
-Built: $(date -u +%Y-%m-%dT%H:%M:%SZ)
-Version: ${VERSION}
-Base: Debian 13 Trixie minimal (debootstrap/mmdebstrap) + Linux ${KVER}
-Boot: BIOS/isolinux + UEFI/GRUB2 (El Torito + isohybrid GPT/MBR EFI System Partition)
-Installer: /usr/sbin/virtagent-install (custom partitions, separate /data, root ext4/xfs/btrfs, data ext4/xfs/btrfs/vfat, multi-NIC DHCP/static IP)
-File manager root: /data (Web /api/v1/files*; only /data accessible)
-Updates: apt (Debian trixie/trixie-updates/trixie-security + local VirtAgentOS apt repo)
-Rootfs: ${ROOTFS}
-ISO:  ${ISO}  size=${ISO_SIZE} bytes  sha256=${ISO_SHA}
-DEB:  ${DEB}  sha256=$(sha256sum "$DEB" | awk '{print $1}')
-APT repo: ${OUT_DIR}/apt-repo
-EOF
-echo "== Debian ISO build complete =="
+{
+  echo "VirtAgentOS Debian 13.8 (Trixie) amd64 build"
+  echo "Built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "Version: ${VERSION}"
+  if [ "$VARIANT" = "wifi" ]; then
+    echo "Variant: wifi (mainstream WiFi firmware and userspace tools)"
+  else
+    echo "Variant: standard (no WiFi firmware/tools; see the separate WiFi release)"
+  fi
+  echo "Base: Debian 13 Trixie minimal (debootstrap/mmdebstrap) + Linux ${KVER}"
+  echo "Boot: BIOS/isolinux + UEFI/GRUB2 (El Torito + isohybrid GPT/MBR EFI System Partition)"
+  echo "Installer: /usr/sbin/virtagent-install (guided tty1 wizard, custom partitions/manual disk tools/existing partitions, root password, NetworkManager per-NIC DHCP/static IP + primary NIC route metric, ping github.com connectivity check, root SSH public key lookup from GitHub/GitLab/Gitee/Codeberg/custom URL, automatic reboot, separate /data, root ext4/xfs/btrfs, data ext4/xfs/btrfs/vfat)"
+  if [ "$VARIANT" = "wifi" ]; then
+    echo "WiFi: mainstream firmware (Intel/Qualcomm Atheros/Realtek/Broadcom/MediaTek/Marvell/TI/ZD1211/Atmel) + kernel wireless modules + wpa_supplicant/iw/rfkill/wireless-regdb"
+  fi
+  echo "File manager root: /data (Web /api/v1/files*; only /data accessible)"
+  echo "Updates: apt (Debian trixie/trixie-updates/trixie-security + local VirtAgentOS apt repo)"
+  echo "Rootfs: ${ROOTFS}"
+  echo "ISO:  ${ISO}  size=${ISO_SIZE} bytes  sha256=${ISO_SHA}"
+  echo "DEB:  ${DEB}  sha256=$(sha256sum "$DEB" | awk '{print $1}')"
+  echo "APT repo: ${OUT_DIR}/apt-repo"
+} > "$OUT_DIR/release-manifest.txt"
+echo "== Debian ISO build complete (${VARIANT}) =="
 cat "$OUT_DIR/release-manifest.txt"

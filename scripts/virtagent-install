@@ -5,9 +5,17 @@
 # Supported filesystems: root ext4/xfs/btrfs; data ext4/xfs/btrfs/vfat.
 # Supported boot (Debian 13): BIOS (MBR/GPT, GRUB) and UEFI (GPT ESP + GRUB).
 #
+# Interactive guide:
+#   virtagent-install
+#   Guides target disk selection, custom/manual partitioning, filesystems, swap,
+#   primary NIC + per-NIC DHCP/static IP, and root password, then installs and
+#   automatically reboots into the installed system (remove the ISO/USB first).
+#
 # Non-interactive example:
 #   virtagent-install --yes --disk /dev/vda --boot uefi --layout gpt \
-#     --root-size 4G --root-fs ext4 --data-size rest --data-fs xfs
+#     --root-size 4G --root-fs ext4 --data-size rest --data-fs xfs \
+#     --primary-nic ens3 --net ens3:dhcp --net ens4:static,10.20.30.40/24,10.20.30.1,223.5.5.5 \
+#     --hostname virtagentos --root-password 'ChangeMe123'
 # Existing partitions (created with parted/sfdisk/fdisk/gdisk) can be reused:
 #   virtagent-install --yes --disk /dev/vda --boot bios --layout mbr \
 #     --existing-root /dev/vda1 --existing-data /dev/vda2 --root-fs ext4 --data-fs xfs
@@ -24,6 +32,12 @@ NET_ARGS_FILE="/tmp/virtagent-net-args.$$"
 NET_STAGE="/tmp/virtagent-net-stage.$$"
 : > "$NET_ARGS_FILE"
 NET_CONFIGURED=0
+SSH_ARGS_FILE="/tmp/virtagent-ssh-args.$$"
+SSH_KEYS_FILE="/tmp/virtagent-ssh-keys.$$"
+: > "$SSH_ARGS_FILE"
+: > "$SSH_KEYS_FILE"
+SSH_KEY_COUNT=0
+SSH_KEY_SOURCES_DESC=""
 
 DISK=""
 BOOT="auto"
@@ -55,53 +69,95 @@ SWAP_UUID=""
 DATA_MOUNTED=0
 EFI_MOUNTED=0
 CHROOT_MOUNTED=0
+ROOT_PASSWORD=""
+ROOT_PASSWORD_FILE=""
+PRIMARY_NIC=""
+REBOOT=1
+BOOT_SET=0
+LAYOUT_SET=0
+EFI_SIZE_SET=0
 
 usage() {
 	cat <<'EOF'
-VirtAgentOS 安装程序
+VirtAgentOS Installer
 
-用法:
-  virtagent-install [选项]
-  virtagent-install <磁盘设备>                    兼容旧用法（提示 yes 后按默认布局安装）
+Usage:
+  virtagent-install [options]
+  virtagent-install <DISK_DEVICE>           Legacy mode (confirm yes to install with the default layout)
 
-选项:
-  --disk DEV              目标磁盘，例如 /dev/vda、/dev/sda、/dev/nvme0n1
-  --boot bios|uefi        引导模式（默认自动检测 UEFI/BIOS）
-  --layout mbr|gpt        分区表（UEFI 必须为 gpt；BIOS 默认 mbr）
-  --root-size SIZE        系统/根分区大小，如 4G、512M；all/rest 表示占用剩余空间
-  --root-fs FS            根分区文件系统: ext4（默认）、xfs、btrfs
-  --data-size SIZE        独立 /data 数据分区大小；rest/all 表示占用剩余空间
-  --data-fs FS            数据分区文件系统: ext4（默认）、xfs、btrfs、vfat
-  --swap-size SIZE        可选 swap 分区大小，如 1G
-  --efi-size SIZE         UEFI ESP 分区大小（默认 64M）
-  --hostname NAME         安装后写入 /etc/hostname
-  --net SPEC              配置网卡（可重复）；SPEC 格式:
-                            <网卡>:dhcp
-                            <网卡>:none
-                            <网卡>:static,<IP/CIDR>[,<网关>[,<DNS1;DNS2>]]
-                          未显式指定的已检测网卡默认使用 DHCP；交互模式下逐网卡询问 DHCP 或静态 IP
-  --existing-root PART    使用已分区好的根分区（跳过自动分区，仍会格式化）
-  --existing-data PART    使用已分区好的数据分区
-  --existing-efi PART     使用已分区好的 EFI 系统分区（UEFI 必需）
-  --existing-swap PART    使用已分区好的 swap 分区
-  --yes                   非交互确认并执行（不出现提示）
-  -h, --help              显示本帮助
+Without --yes, the interactive installation wizard starts:
+  1) Select the target disk (all whole disks are listed) and BIOS/UEFI boot mode;
+  2) Choose automatic partitioning or manual partitioning/reuse of existing partitions:
+     manage the disk with parted/fdisk/gdisk/sfdisk, then select the root partition
+     and optional data/EFI/swap partitions;
+  3) Customize root/data partition sizes, filesystems and optional swap;
+  4) Detect all NICs, select the primary NIC and configure DHCP or static IP/gateway/DNS per NIC;
+  5) Check network connectivity (ping github.com); when reachable, optionally look up root SSH
+     public keys from GitHub/GitLab/Gitee/Codeberg usernames or a custom URL and add them to
+     root's authorized_keys;
+  6) Set the root user password (hidden input, confirmation required);
+  7) Review the summary, type yes to start installation, then reboot into the installed system.
 
-说明:
-  * 系统与 /data 可安装到不同分区，数据分区可按需选择 ext4/xfs/btrfs/vfat。
-  * 安装前可在 Live 环境中使用 parted、sfdisk、fdisk、gdisk/sgdisk、lsblk、
-    blkid、wipefs、mkfs.ext4/xfs/btrfs/vfat 等磁盘管理工具手工分区，再配合
-    --existing-root/--existing-data/--existing-efi 安装。
-  * 多网卡安装：交互模式会逐网卡询问“DHCP 或静态 IP”（可设 IP/CIDR、网关、DNS）；
-    非交互模式用 --net 指定，未指定网卡默认 DHCP；配置写入 Debian
-    systemd-networkd 的每网卡 .network 文件。
-  * 旧的 `virtagent-install /dev/vda` 用法保持可用：输入 yes 后按默认单分区
-    ext4（自动 BIOS/UEFI）安装。
+Options:
+  --disk DEV              Target disk, e.g. /dev/vda, /dev/sda, /dev/nvme0n1
+  --boot bios|uefi        Boot mode (default: auto-detect UEFI/BIOS)
+  --layout mbr|gpt        Partition table (UEFI requires gpt; BIOS defaults to mbr)
+  --root-size SIZE        Root partition size, e.g. 4G, 512M; all/rest uses remaining space
+  --root-fs FS            Root filesystem: ext4 (default), xfs, btrfs
+  --data-size SIZE        Separate /data partition size; rest/all uses remaining space
+  --data-fs FS            Data filesystem: ext4 (default), xfs, btrfs, vfat
+  --swap-size SIZE        Optional swap partition size, e.g. 1G
+  --efi-size SIZE         UEFI ESP partition size (default 64M)
+  --hostname NAME         Write /etc/hostname in the installed system
+  --root-password PW      Set the installed system root password (non-interactive; interactive prompts securely)
+  --root-password-file F  Read the root password from the first line of file F (safe for automation)
+  --net SPEC              Configure a NIC (repeatable); SPEC format:
+                            <iface>:dhcp
+                            <iface>:none
+                            <iface>:static,<IP/CIDR>[,<gateway>[,<DNS1;DNS2>]]
+                          Detected NICs not explicitly configured default to DHCP; interactive
+                          mode asks per NIC: DHCP/static/none
+  --primary-nic IFACE     Primary NIC (management access / preferred default route; selectable interactively)
+  --ssh-key-source SPEC   Fetch root SSH authorized_keys after network connectivity check (repeatable):
+                            github:USERNAME    (https://github.com/USERNAME.keys)
+                            gitlab:USERNAME    (https://gitlab.com/USERNAME.keys)
+                            gitee:USERNAME     (https://gitee.com/USERNAME.keys)
+                            codeberg:USERNAME  (https://codeberg.org/USERNAME.keys)
+                            url:https://...    (custom public key URL; http:// allowed with warning)
+                          Interactive mode prompts for the source only when ping github.com succeeds
+  --reboot                Reboot automatically after installation (default behavior)
+  --no-reboot             Do not reboot after installation (for inspection/testing)
+  --existing-root PART    Use an existing root partition (skip automatic partitioning; formatted)
+  --existing-data PART    Use an existing data partition
+  --existing-efi PART     Use an existing EFI System Partition (required for UEFI)
+  --existing-swap PART    Use an existing swap partition
+  --yes                   Non-interactive confirmation and execution (no prompts)
+  -h, --help              Show this help
+
+Notes:
+  * The system and /data can be installed on separate partitions; data filesystem: ext4/xfs/btrfs/vfat.
+  * In the interactive wizard, choose manual partitioning to enter parted/fdisk/gdisk/sfdisk,
+    then select existing partitions; alternatively partition the disk with disk tools in the Live
+    environment and install non-interactively with --existing-root/--existing-data/--existing-efi.
+  * Multi-NIC installation: interactive mode first selects the primary NIC, then asks per NIC:
+    DHCP, static IP, or none (static accepts IP/CIDR, gateway, DNS); non-interactive mode uses
+    --net/--primary-nic; unconfigured NICs default to DHCP. Configuration is written to per-NIC
+    NetworkManager .nmconnection profiles; the primary NIC gets a lower route metric and its name
+    is written to /etc/virtagentos/primary-nic.
+  * Root SSH public keys: after network configuration, the wizard tests connectivity with
+    `ping github.com`; if reachable, it can fetch public keys from GitHub/GitLab/Gitee/Codeberg
+    profile URLs or a custom URL and append validated keys to root's /root/.ssh/authorized_keys.
+    HTTPS is recommended for custom URLs (plain HTTP is accepted with a warning). Non-interactive
+    mode requires --ssh-key-source and fails if github.com cannot be reached by ping.
+  * GRUB (BIOS or UEFI) and UUID fstab are enabled after installation; the system reboots
+    automatically by default (use --no-reboot to stay in the Live environment).
+  * Legacy `virtagent-install /dev/vda` remains supported: type yes to install with the default
+    single ext4 partition (auto BIOS/UEFI).
 EOF
 }
 
 die() {
-	echo "错误: $*" >&2
+	echo "Error: $*" >&2
 	[ -s "$LOG" ] && tail -20 "$LOG" >&2
 	exit 1
 }
@@ -122,8 +178,144 @@ ask() {
 	printf '%s' "$_ans"
 }
 
+ask_secret() {
+	# ask_secret <prompt>; prints hidden input to stdout
+	_sprompt="$1"
+	_sans=""
+	if [ -t 0 ] && command -v stty >/dev/null 2>&1; then
+		_stty_saved="$(stty -g 2>/dev/null || true)"
+		stty -echo 2>/dev/null || true
+		printf '%s' "$_sprompt" >&2
+		IFS= read -r _sans || _sans=""
+		if [ -n "$_stty_saved" ]; then
+			stty "$_stty_saved" 2>/dev/null || stty echo 2>/dev/null || true
+		else
+			stty echo 2>/dev/null || true
+		fi
+		printf '\n' >&2
+	else
+		printf '%s' "$_sprompt" >&2
+		IFS= read -r _sans || _sans=""
+	fi
+	_sans="$(printf '%s' "$_sans" | tr -d '\r')"
+	printf '%s' "$_sans"
+}
+
+prompt_root_password() {
+	while :; do
+		_pw1="$(ask_secret "Enter root user password: ")"
+		if [ -z "$_pw1" ]; then
+			echo "  Password cannot be empty. Please try again." >&2
+			continue
+		fi
+		case "$_pw1" in
+			*:*) echo "  Password cannot contain a colon (:)" >&2; continue ;;
+		esac
+		_pw2="$(ask_secret "Confirm root user password: ")"
+		if [ "$_pw1" != "$_pw2" ]; then
+			echo "  Passwords do not match. Please try again." >&2
+			continue
+		fi
+		ROOT_PASSWORD="$_pw1"
+		return 0
+	done
+}
+
+part_dev() {
+	_dev="$1"; _n="$2"
+	if [ -b "${_dev}p${_n}" ]; then echo "${_dev}p${_n}"; else echo "${_dev}${_n}"; fi
+}
+
+detect_disks() {
+	# Print: <name> <size> <model...> for whole disks only.
+	lsblk -dn -o NAME,SIZE,TYPE,MODEL 2>/dev/null | while read -r _dn _ds _dt _dm; do
+		[ "$_dt" = "disk" ] || continue
+		case "$_dn" in
+			loop*|ram*|zram*|sr*|fd*) continue ;;
+		esac
+		echo "$_dn $_ds ${_dm:-}"
+	done
+}
+
+ask_partition_dev() {
+	# ask_partition_dev <prompt> <allow-empty: 0/1>
+	_aprompt="$1"
+	_aallow="$2"
+	while :; do
+		_aval="$(ask "$_aprompt" "")"
+		if [ -z "$_aval" ]; then
+			if [ "$_aallow" = "1" ]; then
+				printf ''
+				return 0
+			fi
+			echo "  You must select a partition device" >&2
+			continue
+		fi
+		case "$_aval" in
+			''|*[!0-9]*) ;;
+			*) _aval="$(part_dev "$DISK" "$_aval")" ;;
+		esac
+		if [ -b "$_aval" ]; then
+			printf '%s' "$_aval"
+			return 0
+		fi
+		echo "  Partition device does not exist: $_aval" >&2
+	done
+}
+
+manual_partition_select() {
+	while :; do
+		echo "Current partitions on $DISK:" >&2
+		lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL "$DISK" >&2 2>/dev/null || true
+		echo "Disk management options:" >&2
+		echo "  1) parted interactive partitioning/management" >&2
+		echo "  2) fdisk interactive partitioning/management" >&2
+		echo "  3) gdisk (GPT) interactive partitioning/management" >&2
+		echo "  4) sfdisk interactive partitioning/management" >&2
+		echo "  5) Show all block devices and partition information" >&2
+		echo "  6) Continue with current partitions" >&2
+		echo "  0) Cancel manual partitioning and return to automatic partitioning" >&2
+		_mc="$(ask "Select an option [0-6] (default 6): " "6")"
+		case "$_mc" in
+			0) return 1 ;;
+			1)
+				if command -v parted >/dev/null 2>&1; then parted "$DISK" || true; else echo "parted is not installed" >&2; fi
+				;;
+			2)
+				if command -v fdisk >/dev/null 2>&1; then fdisk "$DISK" || true; else echo "fdisk is not installed" >&2; fi
+				;;
+			3)
+				if command -v gdisk >/dev/null 2>&1; then gdisk "$DISK" || true; else echo "gdisk is not installed" >&2; fi
+				;;
+			4)
+				if command -v sfdisk >/dev/null 2>&1; then sfdisk "$DISK" || true; else echo "sfdisk is not installed" >&2; fi
+				;;
+			5)
+				lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT >&2 2>/dev/null || true
+				;;
+			6|'') break ;;
+			*) echo "Invalid option: $_mc" >&2; continue ;;
+		esac
+		if command -v partprobe >/dev/null 2>&1; then partprobe "$DISK" 2>/dev/null || true; fi
+		if command -v udevadm >/dev/null 2>&1; then udevadm settle 2>/dev/null || true; fi
+		sleep 1
+	done
+	EXISTING_ROOT="$(ask_partition_dev "Root partition device (e.g. /dev/vda2 or partition number 2): " 0)"
+	[ -n "$EXISTING_ROOT" ] || die "No root partition selected"
+	EXISTING_DATA="$(ask_partition_dev "Data partition device (optional, e.g. /dev/vda3 or partition number 3; leave empty for no separate /data): " 1)"
+	EXISTING_EFI=""
+	if [ "$BOOT" = "uefi" ]; then
+		EXISTING_EFI="$(ask_partition_dev "EFI System Partition device (required for UEFI, e.g. /dev/vda1 or partition number 1): " 0)"
+		[ -n "$EXISTING_EFI" ] || { echo "  UEFI mode requires an EFI System Partition" >&2; return 1; }
+	fi
+	EXISTING_SWAP="$(ask_partition_dev "SWAP partition device (optional; leave empty for none): " 1)"
+	EXISTING_MODE=1
+	info "Selected existing partitions: root=$EXISTING_ROOT${EXISTING_DATA:+ data=$EXISTING_DATA}${EXISTING_EFI:+ EFI=$EXISTING_EFI}${EXISTING_SWAP:+ SWAP=$EXISTING_SWAP}"
+	return 0
+}
+
 need_cmd() {
-	command -v "$1" >/dev/null 2>&1 || die "缺少必要命令: $1"
+	command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
 }
 
 is_uint() {
@@ -164,6 +356,66 @@ norm_fs() {
 		"") echo "" ;;
 		*) return 1 ;;
 	esac
+}
+
+ask_valid_size() {
+	# ask_valid_size <prompt> <default> <min_mib> <allow_rest> <allow_empty> <label>
+	_sv_prompt="$1"; _sv_def="$2"; _sv_min="$3"; _sv_rest="$4"; _sv_empty="$5"; _sv_label="$6"
+	while :; do
+		_sv_val="$(ask "$_sv_prompt" "$_sv_def")"
+		if [ -z "$_sv_val" ]; then
+			if [ "$_sv_empty" = "1" ]; then
+				printf ''
+				return 0
+			fi
+			echo "  $_sv_label size cannot be empty" >&2
+			continue
+		fi
+		case "$_sv_val" in
+			*[!0-9]*) ;;
+			*)
+				echo "  Please include a unit (G or M), e.g. ${_sv_val}G or ${_sv_val}M" >&2
+				continue
+				;;
+		esac
+		_sv_mib="$(parse_size_mib "$_sv_val")" || {
+			echo "  Invalid $_sv_label size: $_sv_val (use a number with a G/M suffix, e.g. 4G or 512M)" >&2
+			continue
+		}
+		if [ "$_sv_mib" = "rest" ]; then
+			if [ "$_sv_rest" = "1" ]; then
+				printf 'rest'
+				return 0
+			fi
+			echo "  $_sv_label size does not support rest/all; specify a fixed size (e.g. 4G)" >&2
+			continue
+		fi
+		if ! is_uint "$_sv_mib" || [ "$_sv_mib" -lt "$_sv_min" ]; then
+			echo "  $_sv_label size is too small (${_sv_mib} MiB); minimum is ${_sv_min} MiB. Use a G/M suffix, e.g. 4G for 4 GiB" >&2
+			continue
+		fi
+		printf '%s' "$_sv_val"
+		return 0
+	done
+}
+
+ask_valid_fs() {
+	# ask_valid_fs <prompt> <default> <label> <allowed filesystems...>
+	_fsv_prompt="$1"; _fsv_def="$2"; _fsv_label="$3"; shift 3
+	while :; do
+		_fsv_val="$(ask "$_fsv_prompt" "$_fsv_def")"
+		_fsv_norm="$(norm_fs "$_fsv_val")" || {
+			echo "  Invalid $_fsv_label filesystem: $_fsv_val (allowed: $*)" >&2
+			continue
+		}
+		for _fsv_allowed in "$@"; do
+			if [ "$_fsv_norm" = "$_fsv_allowed" ]; then
+				printf '%s' "$_fsv_norm"
+				return 0
+			fi
+		done
+		echo "  Unsupported $_fsv_label filesystem: $_fsv_val (allowed: $*)" >&2
+	done
 }
 
 # ---------- network configuration helpers (multi-NIC DHCP/static) ----------
@@ -240,12 +492,12 @@ parse_net_spec() {
 	_spec="$1"
 	case "$_spec" in
 		*:*) ;;
-		*) die "无效 --net 配置: $_spec（应形如 eth0:dhcp 或 eth1:static,192.168.1.50/24,192.168.1.1,223.5.5.5）" ;;
+		*) die "Invalid --net specification: $_spec (expected eth0:dhcp or eth1:static,192.168.1.50/24,192.168.1.1,223.5.5.5)" ;;
 	esac
 	_s_iface="${_spec%%:*}"
 	_s_rest="${_spec#*:}"
 	case "$_s_iface" in
-		''|*[!A-Za-z0-9_.-]*) die "无效网卡名称: $_s_iface" ;;
+		''|*[!A-Za-z0-9_.-]*) die "Invalid interface name: $_s_iface" ;;
 	esac
 	case "$_s_rest" in
 		dhcp|DHCP)
@@ -262,9 +514,9 @@ parse_net_spec() {
 			set -- $_s_body
 			IFS="$_old_ifs"; set +f
 			_s_addr="${1:-}"; _s_gw="${2:-}"; _s_dns_raw="${3:-}"
-			valid_cidr "$_s_addr" || die "无效静态 IP/CIDR: $_s_addr（示例 192.168.1.50/24）"
+			valid_cidr "$_s_addr" || die "Invalid static IP/CIDR: $_s_addr (example 192.168.1.50/24)"
 			if [ -n "$_s_gw" ]; then
-				valid_ipv4 "$_s_gw" || die "无效网关地址: $_s_gw"
+				valid_ipv4 "$_s_gw" || die "Invalid gateway address: $_s_gw"
 			fi
 			_s_dns=""
 			if [ -n "$_s_dns_raw" ]; then
@@ -274,14 +526,14 @@ parse_net_spec() {
 				set -- $_s_dns_raw
 				IFS="$_old_ifs"; set +f
 				for _d in "$@"; do
-					valid_ipv4 "$_d" || die "无效 DNS 地址: $_d"
+					valid_ipv4 "$_d" || die "Invalid DNS address: $_d"
 					_s_dns="${_s_dns}${_s_dns:+ }$_d"
 				done
 			fi
 			write_net_cfg "$_s_iface" static "$_s_addr" "$_s_gw" "$_s_dns"
 			;;
 		*)
-			die "无效 --net 配置: $_spec（支持 iface:dhcp、iface:none、iface:static,IP/CIDR[,网关[,DNS1;DNS2]]）"
+			die "Invalid --net specification: $_spec (supported: iface:dhcp, iface:none, iface:static,IP/CIDR[,GW[,DNS1;DNS2]])"
 			;;
 	esac
 }
@@ -293,7 +545,8 @@ cfg_get() {
 
 print_net_summary() {
 	if [ "$NET_CONFIGURED" -gt 0 ]; then
-		info "  网络配置:"
+		info "  Primary NIC: ${PRIMARY_NIC:-none}"
+		info "  Network configuration:"
 		for _sf in "$NET_STAGE"/*; do
 			[ -f "$_sf" ] || continue
 			_si="${_sf##*/}"
@@ -301,15 +554,60 @@ print_net_summary() {
 			_sa="$(cfg_get "$_sf" address)"
 			_sg="$(cfg_get "$_sf" gateway)"
 			_sd="$(cfg_get "$_sf" dns)"
+			_smark=""
+			[ "$_si" = "$PRIMARY_NIC" ] && _smark=" (primary)"
 			case "$_sm" in
-				dhcp) info "    $_si: DHCP 自动获取" ;;
-				static) info "    $_si: 静态 $_sa${_sg:+ 网关 $_sg}${_sd:+ DNS $_sd}" ;;
-				none) info "    $_si: 不配置" ;;
+				dhcp) info "    $_si$_smark: DHCP (automatic)" ;;
+				static) info "    $_si$_smark: static $_sa${_sg:+ gateway $_sg}${_sd:+ DNS $_sd}" ;;
+				none) info "    $_si$_smark: not configured" ;;
 			esac
 		done
 	else
-		info "  网络配置: 未检测到网卡，保留默认配置"
+		info "  Network configuration: no NIC detected, keeping defaults"
 	fi
+}
+
+choose_primary_nic() {
+	_nic_list="$1"
+	if [ -z "$_nic_list" ]; then
+		return 0
+	fi
+	if [ "$YES" = "1" ] || [ "$QUICK" = "1" ] || [ ! -t 0 ]; then
+		if [ -z "$PRIMARY_NIC" ]; then
+			for _cn in $_nic_list; do PRIMARY_NIC="$_cn"; break; done
+		fi
+		return 0
+	fi
+	echo "Detected network interfaces:" >&2
+	_i=0
+	for _cn in $_nic_list; do
+		_i=$((_i + 1))
+		_mac="$(cat "/sys/class/net/$_cn/address" 2>/dev/null || echo '-')"
+		_state="$(cat "/sys/class/net/$_cn/operstate" 2>/dev/null || echo 'unknown')"
+		_ip="$(ip -4 -o addr show dev "$_cn" 2>/dev/null | awk '{printf "%s%s", (n++ ? "," : ""), $4}')"
+		echo "  $_i) $_cn  MAC=$_mac  state=$_state${_ip:+  IP=$_ip}" >&2
+	done
+	_def_idx=1
+	if [ -n "$PRIMARY_NIC" ]; then
+		_k=0
+		for _cn in $_nic_list; do
+			_k=$((_k + 1))
+			if [ "$_cn" = "$PRIMARY_NIC" ]; then _def_idx="$_k"; break; fi
+		done
+	fi
+	while :; do
+		_sel="$(ask "Select the primary NIC (for management access / preferred default route) [1-$_i] (default $_def_idx): " "$_def_idx")"
+		is_uint "$_sel" || { echo "  Please enter a number" >&2; continue; }
+		if [ "$_sel" -ge 1 ] && [ "$_sel" -le "$_i" ]; then
+			_k=0
+			for _cn in $_nic_list; do
+				_k=$((_k + 1))
+				if [ "$_k" = "$_sel" ]; then PRIMARY_NIC="$_cn"; break; fi
+			done
+			return 0
+		fi
+		echo "  Number out of range" >&2
+	done
 }
 
 setup_network_plan() {
@@ -321,19 +619,41 @@ setup_network_plan() {
 		done < "$NET_ARGS_FILE"
 	fi
 	_nics="$(detect_nics | tr '\n' ' ')"
-	# Interactive wizard: ask per detected NIC (unless already configured by --net).
+	if [ -n "$PRIMARY_NIC" ]; then
+		case " $_nics " in
+			*" $PRIMARY_NIC "*) ;;
+			*)
+				if [ ! -d "/sys/class/net/$PRIMARY_NIC" ]; then
+					die "Primary NIC does not exist: $PRIMARY_NIC"
+				fi
+				;;
+		esac
+	fi
+	# Interactive wizard: choose primary NIC, then configure each detected NIC
+	# (unless already configured by --net).
 	if [ "$YES" = "0" ] && [ "$QUICK" = "0" ] && [ -t 0 ]; then
+		choose_primary_nic "$_nics"
+		_order=""
+		[ -n "$PRIMARY_NIC" ] && _order="$PRIMARY_NIC"
 		for _wi in $_nics; do
+			[ "$_wi" = "$PRIMARY_NIC" ] && continue
+			_order="$_order $_wi"
+		done
+		for _wi in $_order; do
 			[ -f "$NET_STAGE/$_wi" ] && continue
-			echo "检测到网卡 $_wi" >&2
-			_use_dhcp="$(ask "  网卡 $_wi 使用 DHCP 自动获取 IP? [Y/n]: " "y")"
-			case "$_use_dhcp" in
-				n|N|no|NO)
+			if [ "$_wi" = "$PRIMARY_NIC" ]; then
+				echo "Configuring primary NIC $_wi" >&2
+			else
+				echo "Configuring NIC $_wi" >&2
+			fi
+			_wm="$(ask "  Mode [1] DHCP (automatic) [2] Static IP [3] Do not configure (default 1): " "1")"
+			case "$_wm" in
+				2|static|STATIC|s|S)
 					_wa=""
 					while [ -z "$_wa" ]; do
-						_wa="$(ask "  静态 IP/CIDR（如 192.168.1.50/24）: " "")"
+						_wa="$(ask "  Static IP/CIDR (e.g. 192.168.1.50/24): " "")"
 						if ! valid_cidr "$_wa"; then
-							echo "  地址格式无效，请输入 IPv4/CIDR（如 192.168.1.50/24）" >&2
+							echo "  Invalid address format; enter IPv4/CIDR (e.g. 192.168.1.50/24)" >&2
 							_wa=""
 							[ -t 0 ] || break
 						fi
@@ -342,23 +662,31 @@ setup_network_plan() {
 						write_net_cfg "$_wi" dhcp "" "" ""
 						continue
 					fi
-					_wg="$(ask "  网关（可留空）: " "")"
+					_wg="$(ask "  Gateway (optional): " "")"
 					if [ -n "$_wg" ] && ! valid_ipv4 "$_wg"; then
-						echo "  网关地址无效，已忽略" >&2
+						echo "  Invalid gateway address; ignored" >&2
 						_wg=""
 					fi
-					_wd_in="$(ask "  DNS（可留空，多个用空格或分号分隔）: " "")"
+					_wd_in="$(ask "  DNS (optional; separate multiple with spaces or semicolons): " "")"
 					_wd=""
 					if [ -n "$_wd_in" ]; then
 						for _x in $(printf '%s' "$_wd_in" | tr ';,' '  '); do
 							if valid_ipv4 "$_x"; then
 								_wd="${_wd}${_wd:+ }$_x"
 							else
-								echo "  DNS 无效已忽略: $_x" >&2
+								echo "  Invalid DNS address ignored: $_x" >&2
 							fi
 						done
 					fi
 					write_net_cfg "$_wi" static "$_wa" "$_wg" "$_wd"
+					;;
+				3|none|off|NONE|OFF|n|N)
+					if [ "$_wi" = "$PRIMARY_NIC" ]; then
+						echo "  Primary NIC cannot be set to 'Do not configure'; using DHCP instead" >&2
+						write_net_cfg "$_wi" dhcp "" "" ""
+					else
+						write_net_cfg "$_wi" none "" "" ""
+					fi
 					;;
 				*)
 					write_net_cfg "$_wi" dhcp "" "" ""
@@ -370,18 +698,54 @@ setup_network_plan() {
 	for _di in $_nics; do
 		[ -f "$NET_STAGE/$_di" ] || write_net_cfg "$_di" dhcp "" "" ""
 	done
+	if [ -n "$PRIMARY_NIC" ] && [ ! -f "$NET_STAGE/$PRIMARY_NIC" ]; then
+		if [ -d "/sys/class/net/$PRIMARY_NIC" ]; then
+			write_net_cfg "$PRIMARY_NIC" dhcp "" "" ""
+		else
+			die "Primary NIC does not exist: $PRIMARY_NIC"
+		fi
+	fi
 	NET_CONFIGURED=0
 	for _cf in "$NET_STAGE"/*; do
 		[ -f "$_cf" ] && NET_CONFIGURED=$((NET_CONFIGURED + 1))
 	done
+	# Resolve default primary NIC if not specified.
+	if [ -z "$PRIMARY_NIC" ]; then
+		for _ni in $_nics; do
+			if [ -f "$NET_STAGE/$_ni" ] && [ "$(cfg_get "$NET_STAGE/$_ni" mode)" != "none" ]; then
+				PRIMARY_NIC="$_ni"
+				break
+			fi
+		done
+	fi
+	if [ -z "$PRIMARY_NIC" ]; then
+		for _sf in "$NET_STAGE"/*; do
+			[ -f "$_sf" ] || continue
+			if [ "$(cfg_get "$_sf" mode)" != "none" ]; then
+				PRIMARY_NIC="${_sf##*/}"
+				break
+			fi
+		done
+	fi
+	if [ -n "$PRIMARY_NIC" ] && [ -f "$NET_STAGE/$PRIMARY_NIC" ] && [ "$(cfg_get "$NET_STAGE/$PRIMARY_NIC" mode)" = "none" ]; then
+		die "Primary NIC $PRIMARY_NIC cannot be configured as none"
+	fi
 }
 
 apply_network_config() {
 	[ "$NET_CONFIGURED" -gt 0 ] || return 0
+	if [ -n "$PRIMARY_NIC" ]; then
+		mkdir -p "$TARGET_MNT/etc/virtagentos"
+		printf '%s\n' "$PRIMARY_NIC" > "$TARGET_MNT/etc/virtagentos/primary-nic"
+		chmod 0644 "$TARGET_MNT/etc/virtagentos/primary-nic"
+	fi
 	if [ -f "$TARGET_MNT/etc/debian_version" ]; then
-		_ndir="$TARGET_MNT/etc/systemd/network"
-		mkdir -p "$_ndir"
-		rm -f "$_ndir/20-wired.network"
+		_nmdir="$TARGET_MNT/etc/NetworkManager/system-connections"
+		mkdir -p "$_nmdir"
+		chmod 0700 "$_nmdir"
+		mkdir -p "$TARGET_MNT/etc/systemd/network"
+		rm -f "$TARGET_MNT/etc/systemd/network/10-"*.network "$TARGET_MNT/etc/systemd/network/20-wired.network"
+		_ncounter=0
 		for _nf in "$NET_STAGE"/*; do
 			[ -f "$_nf" ] || continue
 			_ni="${_nf##*/}"
@@ -389,27 +753,58 @@ apply_network_config() {
 			_na="$(cfg_get "$_nf" address)"
 			_ng="$(cfg_get "$_nf" gateway)"
 			_nd="$(cfg_get "$_nf" dns)"
-			_nout="$_ndir/10-$_ni.network"
+			_nout="$_nmdir/10-$_ni.nmconnection"
 			if [ "$_nm" = "none" ]; then
 				rm -f "$_nout"
 				continue
 			fi
+			_ncounter=$((_ncounter + 1))
+			_nmetric=200
+			_nprio=50
+			if [ "$_ni" = "$PRIMARY_NIC" ]; then
+				_nmetric=100
+				_nprio=100
+			fi
+			_nuuid="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || true)"
+			[ -n "$_nuuid" ] || _nuuid="00000000-0000-4000-8000-$(printf '%012d' "$_ncounter")"
 			{
-				echo "[Match]"
-				echo "Name=$_ni"
+				echo "[connection]"
+				echo "id=$_ni"
+				echo "uuid=$_nuuid"
+				echo "type=ethernet"
+				echo "interface-name=$_ni"
+				echo "autoconnect=true"
+				echo "autoconnect-priority=$_nprio"
 				echo
-				echo "[Network]"
+				echo "[ethernet]"
+				echo
+				echo "[ipv4]"
 				case "$_nm" in
-					dhcp) echo "DHCP=yes" ;;
+					dhcp)
+						echo "method=auto"
+						echo "route-metric=$_nmetric"
+						;;
 					static)
-						echo "Address=$_na"
-						[ -n "$_ng" ] && echo "Gateway=$_ng"
-						[ -n "$_nd" ] && echo "DNS=$_nd"
+						echo "method=manual"
+						if [ -n "$_ng" ]; then
+							echo "address1=$_na,$_ng"
+						else
+							echo "address1=$_na"
+						fi
+						if [ -n "$_nd" ]; then
+							_nd_kv="$(printf '%s' "$_nd" | tr ' ' ';')"
+							echo "dns=${_nd_kv};"
+						fi
+						echo "route-metric=$_nmetric"
 						;;
 				esac
+				echo
+				echo "[ipv6]"
+				echo "method=auto"
 			} > "$_nout"
+			chmod 0600 "$_nout"
 		done
-		info "网络配置已写入 systemd-networkd ($_ndir)"
+		info "Network configuration written to NetworkManager ($_nmdir)${PRIMARY_NIC:+, primary NIC $PRIMARY_NIC}"
 	else
 		_intf="$TARGET_MNT/etc/network/interfaces"
 		mkdir -p "$TARGET_MNT/etc/network"
@@ -459,54 +854,318 @@ apply_network_config() {
 			} > "$TARGET_MNT/etc/resolv.conf"
 			chmod 0644 "$TARGET_MNT/etc/resolv.conf"
 		fi
-		info "网络配置已写入 /etc/network/interfaces"
+		info "Network configuration written to /etc/network/interfaces"
 	fi
+}
+
+# ---------- root SSH public key lookup (GitHub/GitLab/Gitee/Codeberg/custom URL) ----------
+network_ping_github() {
+	if ! command -v ping >/dev/null 2>&1; then
+		return 1
+	fi
+	_pg_try=1
+	while [ "$_pg_try" -le 3 ]; do
+		if ping -4 -c 1 -W 3 github.com >/dev/null 2>&1; then
+			return 0
+		fi
+		if [ "$_pg_try" -lt 3 ]; then sleep 1; fi
+		_pg_try=$((_pg_try + 1))
+	done
+	return 1
+}
+
+valid_ssh_username() {
+	case "$1" in
+		''|*[!A-Za-z0-9_.-]*|[_.-]*) return 1 ;;
+	esac
+	[ "${#1}" -le 100 ]
+}
+
+resolve_ssh_key_source() {
+	_rsk_spec="$1"
+	case "$_rsk_spec" in
+		github:*)
+			_rsk_kind="GitHub"; _rsk_user="${_rsk_spec#github:}"
+			;;
+		gitlab:*)
+			_rsk_kind="GitLab"; _rsk_user="${_rsk_spec#gitlab:}"
+			;;
+		gitee:*)
+			_rsk_kind="Gitee"; _rsk_user="${_rsk_spec#gitee:}"
+			;;
+		codeberg:*)
+			_rsk_kind="Codeberg"; _rsk_user="${_rsk_spec#codeberg:}"
+			;;
+		url:*)
+			_rsk_kind="URL"; _rsk_url="${_rsk_spec#url:}"
+			;;
+		http://*|https://*)
+			_rsk_kind="URL"; _rsk_url="$_rsk_spec"
+			;;
+		*)
+			echo "  Invalid SSH public key source: $_rsk_spec" >&2
+			echo "  Expected github:USER, gitlab:USER, gitee:USER, codeberg:USER or url:https://..." >&2
+			return 1
+			;;
+	esac
+	if [ "$_rsk_kind" != "URL" ]; then
+		if ! valid_ssh_username "$_rsk_user"; then
+			echo "  Invalid $_rsk_kind username: $_rsk_user" >&2
+			return 1
+		fi
+		case "$_rsk_kind" in
+			GitHub) _rsk_base="https://github.com" ;;
+			GitLab) _rsk_base="https://gitlab.com" ;;
+			Gitee) _rsk_base="https://gitee.com" ;;
+			Codeberg) _rsk_base="https://codeberg.org" ;;
+		esac
+		_rsk_url="${_rsk_base}/${_rsk_user}.keys"
+		SSH_FETCH_LABEL="${_rsk_kind}:${_rsk_user}"
+	else
+		_rsk_url="$(printf '%s' "$_rsk_url" | tr -d '\r')"
+		if ! printf '%s' "$_rsk_url" | grep -Eq '^https?://[A-Za-z0-9._~:/?#@!$&()*+,;=%-]+$'; then
+			echo "  Invalid public key URL: $_rsk_url (expected http:// or https:// URL without spaces)" >&2
+			return 1
+		fi
+		SSH_FETCH_LABEL="URL:${_rsk_url}"
+	fi
+	SSH_FETCH_URL="$_rsk_url"
+	return 0
+}
+
+validate_ssh_public_key_line() {
+	# Accept standard OpenSSH public key lines: "<type> <base64-key> [comment]".
+	# Options prefix is rejected to keep root authorized_keys predictable.
+	_vlk_line="$1"
+	[ -n "$_vlk_line" ] || return 1
+	case "$_vlk_line" in \#*) return 1 ;; esac
+	if ! printf '%s' "$_vlk_line" | LC_ALL=C grep -Eq '^[ -~]+$'; then
+		return 1
+	fi
+	set -f
+	# shellcheck disable=SC2086
+	set -- $_vlk_line
+	set +f
+	[ "$#" -ge 2 ] || return 1
+	_vlk_type="$1"
+	_vlk_blob="$2"
+	case "$_vlk_type" in
+		ssh-rsa|ssh-ed25519|ssh-dss|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)
+			;;
+		*) return 1 ;;
+	esac
+	[ "${#_vlk_blob}" -ge 40 ] || return 1
+	printf '%s' "$_vlk_blob" | grep -Eq '^[A-Za-z0-9+/]+={0,3}$'
+}
+
+fetch_ssh_keys() {
+	_fsk_spec="$1"
+	resolve_ssh_key_source "$_fsk_spec" || return 1
+	_fsk_url="$SSH_FETCH_URL"
+	_fsk_label="$SSH_FETCH_LABEL"
+	case "$_fsk_url" in
+		http://*) info "  Warning: fetching SSH public keys over unencrypted HTTP: $_fsk_url" ;;
+	esac
+	if ! command -v curl >/dev/null 2>&1; then
+		echo "  Error: curl is required to fetch SSH public keys" >&2
+		return 1
+	fi
+	_fsk_raw="/tmp/virtagent-ssh-fetch.$$"
+	rm -f "$_fsk_raw"
+	if ! curl -fsSL --proto '=http,https' --proto-redir '=http,https' \
+		--connect-timeout 10 --max-time 25 --max-filesize 262144 \
+		-o "$_fsk_raw" "$_fsk_url" >>"$LOG" 2>&1; then
+		echo "  Failed to fetch SSH public keys from $_fsk_label ($_fsk_url)" >&2
+		rm -f "$_fsk_raw"
+		return 1
+	fi
+	if [ ! -s "$_fsk_raw" ]; then
+		echo "  No SSH public keys returned by $_fsk_label ($_fsk_url)" >&2
+		rm -f "$_fsk_raw"
+		return 1
+	fi
+	_fsk_added=0
+	_fsk_invalid=0
+	_fsk_duplicate=0
+	while IFS= read -r _fsk_line || [ -n "$_fsk_line" ]; do
+		_fsk_line="$(printf '%s' "$_fsk_line" | tr -d '\r' | tr '\t' ' ')"
+		[ -n "$_fsk_line" ] || continue
+		while :; do
+			case "$_fsk_line" in
+				' '*) _fsk_line="${_fsk_line# }" ;;
+				*) break ;;
+			esac
+		done
+		case "$_fsk_line" in \#*) continue ;; esac
+		if ! validate_ssh_public_key_line "$_fsk_line"; then
+			_fsk_invalid=$((_fsk_invalid + 1))
+			continue
+		fi
+		if grep -Fqx -- "$_fsk_line" "$SSH_KEYS_FILE"; then
+			_fsk_duplicate=$((_fsk_duplicate + 1))
+			continue
+		fi
+		printf '%s\n' "$_fsk_line" >> "$SSH_KEYS_FILE"
+		_fsk_added=$((_fsk_added + 1))
+	done < "$_fsk_raw"
+	rm -f "$_fsk_raw"
+	if [ "$_fsk_added" -eq 0 ]; then
+		if [ "$_fsk_duplicate" -gt 0 ]; then
+			if [ "$_fsk_invalid" -gt 0 ]; then
+				info "  SSH public keys from $_fsk_label are already queued (ignored $_fsk_invalid invalid line(s))"
+			else
+				info "  SSH public keys from $_fsk_label are already queued"
+			fi
+			return 0
+		fi
+		echo "  No new valid SSH public keys found at $_fsk_label (ignored $_fsk_invalid invalid line(s))" >&2
+		return 1
+	fi
+	SSH_KEY_COUNT=$((SSH_KEY_COUNT + _fsk_added))
+	if [ -n "$SSH_KEY_SOURCES_DESC" ]; then
+		SSH_KEY_SOURCES_DESC="${SSH_KEY_SOURCES_DESC}, "
+	fi
+	SSH_KEY_SOURCES_DESC="${SSH_KEY_SOURCES_DESC}${_fsk_label} (${_fsk_added})"
+	if [ "$_fsk_invalid" -gt 0 ]; then
+		info "  Added $_fsk_added SSH public key(s) from $_fsk_label (ignored $_fsk_invalid invalid line(s))"
+	else
+		info "  Added $_fsk_added SSH public key(s) from $_fsk_label"
+	fi
+	return 0
+}
+
+prompt_public_key_sources() {
+	while :; do
+		echo "Root SSH public key lookup:" >&2
+		echo "  1) GitHub username (https://github.com/<username>.keys)" >&2
+		echo "  2) GitLab username (https://gitlab.com/<username>.keys)" >&2
+		echo "  3) Gitee username (https://gitee.com/<username>.keys)" >&2
+		echo "  4) Codeberg username (https://codeberg.org/<username>.keys)" >&2
+		echo "  5) Custom public key URL" >&2
+		echo "  6) Done / skip public key lookup" >&2
+		_pk_choice="$(ask "Select public key source [1-6] (default 6): " "6")"
+		case "$_pk_choice" in
+			1|github|GitHub) _pk_kind="github"; _pk_prompt="GitHub username: " ;;
+			2|gitlab|GitLab) _pk_kind="gitlab"; _pk_prompt="GitLab username: " ;;
+			3|gitee|Gitee) _pk_kind="gitee"; _pk_prompt="Gitee username: " ;;
+			4|codeberg|Codeberg) _pk_kind="codeberg"; _pk_prompt="Codeberg username: " ;;
+			5|url|URL) _pk_kind="url"; _pk_prompt="Public key URL (https://... or http://...): " ;;
+			6|done|skip|n|N|'') break ;;
+			*)
+				echo "  Please enter a number from 1 to 6" >&2
+				continue
+				;;
+		esac
+		_pk_value="$(ask "  $_pk_prompt" "")"
+		_pk_value="$(printf '%s' "$_pk_value" | tr -d '\r\t')"
+		if [ -z "$_pk_value" ]; then
+			echo "  Value cannot be empty" >&2
+			continue
+		fi
+		if fetch_ssh_keys "${_pk_kind}:${_pk_value}"; then
+			continue
+		fi
+		_pk_retry="$(ask "  Public key lookup failed. Try another source? [y/N]: " "n")"
+		case "$_pk_retry" in
+			y|Y|yes|YES) continue ;;
+			*) break ;;
+		esac
+	done
+}
+
+print_ssh_key_summary() {
+	if [ "$SSH_KEY_COUNT" -gt 0 ]; then
+		info "  root SSH public keys: ${SSH_KEY_COUNT} key(s) from ${SSH_KEY_SOURCES_DESC}"
+	else
+		info "  root SSH public keys: none"
+	fi
+}
+
+apply_ssh_authorized_keys() {
+	[ "$SSH_KEY_COUNT" -gt 0 ] || return 0
+	[ -s "$SSH_KEYS_FILE" ] || return 0
+	info "Installing root SSH authorized keys..."
+	mkdir -p "$TARGET_MNT/root/.ssh"
+	chmod 0700 "$TARGET_MNT/root/.ssh"
+	touch "$TARGET_MNT/root/.ssh/authorized_keys"
+	chmod 0600 "$TARGET_MNT/root/.ssh/authorized_keys"
+	while IFS= read -r _aak_line || [ -n "$_aak_line" ]; do
+		[ -n "$_aak_line" ] || continue
+		if grep -Fqx -- "$_aak_line" "$TARGET_MNT/root/.ssh/authorized_keys"; then
+			continue
+		fi
+		printf '%s\n' "$_aak_line" >> "$TARGET_MNT/root/.ssh/authorized_keys"
+	done < "$SSH_KEYS_FILE"
+	chown 0:0 "$TARGET_MNT/root" "$TARGET_MNT/root/.ssh" "$TARGET_MNT/root/.ssh/authorized_keys"
+	info "  root authorized_keys: $(grep -c . "$TARGET_MNT/root/.ssh/authorized_keys" 2>/dev/null || echo 0) key(s)"
 }
 
 # ---------- argument parsing ----------
 while [ $# -gt 0 ]; do
 	case "$1" in
-		--disk) [ $# -ge 2 ] || die "--disk 需要参数"; DISK="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--disk) [ $# -ge 2 ] || die "--disk requires an argument"; DISK="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--disk=*) DISK="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--boot) [ $# -ge 2 ] || die "--boot 需要参数"; BOOT="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
-		--boot=*) BOOT="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--layout) [ $# -ge 2 ] || die "--layout 需要参数"; LAYOUT="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
-		--layout=*) LAYOUT="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--root-size) [ $# -ge 2 ] || die "--root-size 需要参数"; ROOT_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--boot) [ $# -ge 2 ] || die "--boot requires an argument"; BOOT="$2"; BOOT_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--boot=*) BOOT="${1#*=}"; BOOT_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--layout) [ $# -ge 2 ] || die "--layout requires an argument"; LAYOUT="$2"; LAYOUT_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--layout=*) LAYOUT="${1#*=}"; LAYOUT_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--root-size) [ $# -ge 2 ] || die "--root-size requires an argument"; ROOT_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--root-size=*) ROOT_SIZE="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--root-fs) [ $# -ge 2 ] || die "--root-fs 需要参数"; ROOT_FS="$2"; ROOT_FS_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--root-fs) [ $# -ge 2 ] || die "--root-fs requires an argument"; ROOT_FS="$2"; ROOT_FS_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--root-fs=*) ROOT_FS="${1#*=}"; ROOT_FS_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--data-size) [ $# -ge 2 ] || die "--data-size 需要参数"; DATA_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--data-size) [ $# -ge 2 ] || die "--data-size requires an argument"; DATA_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--data-size=*) DATA_SIZE="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--data-fs) [ $# -ge 2 ] || die "--data-fs 需要参数"; DATA_FS="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--data-fs) [ $# -ge 2 ] || die "--data-fs requires an argument"; DATA_FS="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--data-fs=*) DATA_FS="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--swap-size) [ $# -ge 2 ] || die "--swap-size 需要参数"; SWAP_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--swap-size) [ $# -ge 2 ] || die "--swap-size requires an argument"; SWAP_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--swap-size=*) SWAP_SIZE="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--efi-size) [ $# -ge 2 ] || die "--efi-size 需要参数"; EFI_SIZE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
-		--efi-size=*) EFI_SIZE="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--hostname) [ $# -ge 2 ] || die "--hostname 需要参数"; HOSTNAME_ARG="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--efi-size) [ $# -ge 2 ] || die "--efi-size requires an argument"; EFI_SIZE="$2"; EFI_SIZE_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--efi-size=*) EFI_SIZE="${1#*=}"; EFI_SIZE_SET=1; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--hostname) [ $# -ge 2 ] || die "--hostname requires an argument"; HOSTNAME_ARG="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--hostname=*) HOSTNAME_ARG="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--net) [ $# -ge 2 ] || die "--net 需要参数"; printf '%s\n' "$2" >> "$NET_ARGS_FILE"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--root-password) [ $# -ge 2 ] || die "--root-password requires an argument"; ROOT_PASSWORD="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--root-password=*) ROOT_PASSWORD="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--root-password-file) [ $# -ge 2 ] || die "--root-password-file requires an argument"; ROOT_PASSWORD_FILE="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--root-password-file=*) ROOT_PASSWORD_FILE="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--primary-nic) [ $# -ge 2 ] || die "--primary-nic requires an argument"; PRIMARY_NIC="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--primary-nic=*) PRIMARY_NIC="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--ssh-key-source) [ $# -ge 2 ] || die "--ssh-key-source requires an argument"; printf '%s\n' "$2" >> "$SSH_ARGS_FILE"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--ssh-key-source=*) printf '%s\n' "${1#*=}" >> "$SSH_ARGS_FILE"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
+		--net) [ $# -ge 2 ] || die "--net requires an argument"; printf '%s\n' "$2" >> "$NET_ARGS_FILE"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--net=*) printf '%s\n' "${1#*=}" >> "$NET_ARGS_FILE"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--existing-root) [ $# -ge 2 ] || die "--existing-root 需要参数"; EXISTING_ROOT="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--reboot) REBOOT=1; shift;;
+		--no-reboot) REBOOT=0; shift;;
+		--existing-root) [ $# -ge 2 ] || die "--existing-root requires an argument"; EXISTING_ROOT="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--existing-root=*) EXISTING_ROOT="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--existing-data) [ $# -ge 2 ] || die "--existing-data 需要参数"; EXISTING_DATA="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--existing-data) [ $# -ge 2 ] || die "--existing-data requires an argument"; EXISTING_DATA="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--existing-data=*) EXISTING_DATA="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--existing-efi) [ $# -ge 2 ] || die "--existing-efi 需要参数"; EXISTING_EFI="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--existing-efi) [ $# -ge 2 ] || die "--existing-efi requires an argument"; EXISTING_EFI="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--existing-efi=*) EXISTING_EFI="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
-		--existing-swap) [ $# -ge 2 ] || die "--existing-swap 需要参数"; EXISTING_SWAP="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
+		--existing-swap) [ $# -ge 2 ] || die "--existing-swap requires an argument"; EXISTING_SWAP="$2"; OPT_COUNT=$((OPT_COUNT+1)); shift 2;;
 		--existing-swap=*) EXISTING_SWAP="${1#*=}"; OPT_COUNT=$((OPT_COUNT+1)); shift;;
 		--yes|-y) YES=1; shift;;
 		-h|--help) usage; exit 0;;
 		--) shift; if [ $# -gt 0 ] && [ -z "$DISK" ]; then DISK="$1"; shift; fi;;
-		-*) die "未知参数: $1（使用 --help 查看帮助）";;
-		*) if [ -z "$DISK" ]; then DISK="$1"; shift; else die "多余参数: $1"; fi;;
+		-*) die "Unknown option: $1 (use --help for help)";;
+		*) if [ -z "$DISK" ]; then DISK="$1"; shift; else die "Unexpected argument: $1"; fi;;
 	esac
 done
 
 if [ "$OPT_COUNT" = "0" ] && [ -n "$DISK" ]; then
 	LEGACY=1
 fi
+
+if [ -n "$ROOT_PASSWORD_FILE" ]; then
+	if [ -n "$ROOT_PASSWORD" ]; then
+		die "--root-password and --root-password-file cannot be used together"
+	fi
+	[ -r "$ROOT_PASSWORD_FILE" ] || die "Cannot read root password file: $ROOT_PASSWORD_FILE"
+	ROOT_PASSWORD="$(head -n 1 "$ROOT_PASSWORD_FILE" 2>/dev/null | tr -d '\r\n')"
+	[ -n "$ROOT_PASSWORD" ] || die "Root password file is empty: $ROOT_PASSWORD_FILE"
+fi
+case "$ROOT_PASSWORD" in
+	*:*) die "Root password cannot contain a colon (:)" ;;
+esac
 
 # ---------- basic validation ----------
 need_cmd blkid
@@ -523,28 +1182,63 @@ need_cmd sed
 
 if [ -z "$DISK" ]; then
 	if [ "$YES" = "1" ]; then
-		die "必须通过 --disk 指定目标磁盘"
+		die "Target disk must be specified via --disk"
 	fi
-	echo "可用块设备:" >&2
-	if command -v lsblk >/dev/null 2>&1; then
+	if [ -t 0 ] && command -v lsblk >/dev/null 2>&1; then
+		_disks="$(detect_disks)"
+		if [ -n "$_disks" ]; then
+			echo "Detected disks:" >&2
+			printf '%s\n' "$_disks" | awk '{ printf "  %d) /dev/%s  %s", NR, $1, $2; for (i = 3; i <= NF; i++) printf " %s", $i; printf "\n" }' >&2
+			while :; do
+				_sel="$(ask "Select target disk number or enter a device path (e.g. 1 or /dev/vda): " "")"
+				case "$_sel" in
+					/dev/*) DISK="$_sel"; break ;;
+					'')
+						echo "  Please enter a disk number or a /dev/... path" >&2
+						;;
+					*[!0-9]*)
+						echo "  Invalid input; enter a disk number or a /dev/... path" >&2
+						;;
+					*)
+						_disksel="$(printf '%s\n' "$_disks" | sed -n "${_sel}p" | awk '{print $1}')"
+						if [ -n "$_disksel" ]; then
+							DISK="/dev/$_disksel"
+							break
+						fi
+						echo "  Number out of range" >&2
+						;;
+				esac
+			done
+		else
+			echo "Available block devices:" >&2
+			lsblk -d -o NAME,SIZE,TYPE,MODEL 2>/dev/null >&2 || true
+			while :; do
+				DISK="$(ask "Enter target disk device (e.g. /dev/vda): " "")"
+				case "$DISK" in /dev/*) break ;; esac
+				echo "  Target disk must be a /dev/... block device path" >&2
+			done
+		fi
+	elif command -v lsblk >/dev/null 2>&1; then
+		echo "Available block devices:" >&2
 		lsblk -d -o NAME,SIZE,TYPE,MODEL 2>/dev/null >&2 || true
+		DISK="$(ask "Enter target disk device (e.g. /dev/vda): " "")"
 	else
 		cat /proc/partitions >&2
+		DISK="$(ask "Enter target disk device (e.g. /dev/vda): " "")"
 	fi
-	DISK="$(ask "请输入目标磁盘设备 (例如 /dev/vda): " "")"
-	[ -n "$DISK" ] || die "未指定目标磁盘"
+	[ -n "$DISK" ] || die "No target disk specified"
 fi
 
 case "$DISK" in
 	/dev/*) ;;
-	*) die "目标磁盘必须是 /dev/... 块设备路径: $DISK" ;;
+	*) die "Target disk must be a /dev/... block device path: $DISK" ;;
 esac
-[ -b "$DISK" ] || die "目标磁盘不存在或不是块设备: $DISK"
+[ -b "$DISK" ] || die "Target disk does not exist or is not a block device: $DISK"
 if command -v lsblk >/dev/null 2>&1; then
 	_dtype="$(lsblk -dn -o TYPE "$DISK" 2>/dev/null | tr -d ' ' | head -1)"
 	case "$_dtype" in
 		""|disk|loop|rom) ;;
-		*) die "$DISK 不是整块磁盘（类型: $_dtype），请指定磁盘设备而不是分区" ;;
+		*) die "$DISK is not a whole disk (type: $_dtype); specify the disk device, not a partition" ;;
 	esac
 fi
 
@@ -559,53 +1253,140 @@ fi
 if [ "$BOOT" = "auto" ]; then
 	if [ -d /sys/firmware/efi ]; then BOOT="uefi"; else BOOT="bios"; fi
 fi
-case "$BOOT" in bios|uefi) ;; *) die "无效引导模式: $BOOT（可选 bios/uefi）";; esac
+case "$BOOT" in bios|uefi) ;; *) die "Invalid boot mode: $BOOT (choose bios or uefi)";; esac
 if [ "$LAYOUT" = "auto" ]; then
 	if [ "$BOOT" = "uefi" ]; then LAYOUT="gpt"; else LAYOUT="mbr"; fi
 fi
-case "$LAYOUT" in mbr|gpt) ;; *) die "无效分区表: $LAYOUT（可选 mbr/gpt）";; esac
+case "$LAYOUT" in mbr|gpt) ;; *) die "Invalid partition table: $LAYOUT (choose mbr or gpt)";; esac
 if [ "$BOOT" = "uefi" ] && [ "$LAYOUT" != "gpt" ]; then
-	die "UEFI 引导要求 GPT 分区表（--layout gpt）"
+	die "UEFI boot requires a GPT partition table (--layout gpt)"
 fi
 
-# Existing partition mode?
+# Existing partition mode (explicit CLI flags or manual selection in wizard).
 EXISTING_MODE=0
 if [ -n "$EXISTING_ROOT" ]; then
 	EXISTING_MODE=1
-	[ -b "$EXISTING_ROOT" ] || die "根分区不存在: $EXISTING_ROOT"
+fi
+
+# ---------- interactive wizard ----------
+if [ "$QUICK" = "0" ] && [ "$YES" = "0" ]; then
+	if [ -t 0 ]; then
+		echo "==============================================" >&2
+		echo "        VirtAgentOS Installation Wizard" >&2
+		echo "==============================================" >&2
+		echo "Target disk: $DISK" >&2
+		if [ "$BOOT_SET" = "0" ]; then
+			BOOT="$(ask "Boot mode bios/uefi (default $BOOT): " "$BOOT")"
+		fi
+		case "$BOOT" in bios|uefi) ;; *) die "Invalid boot mode: $BOOT";; esac
+		if [ "$BOOT" = "uefi" ]; then
+			LAYOUT="gpt"
+		elif [ "$LAYOUT_SET" = "0" ]; then
+			LAYOUT="$(ask "Partition table mbr/gpt (default $LAYOUT): " "$LAYOUT")"
+		fi
+		case "$LAYOUT" in mbr|gpt) ;; *) die "Invalid partition table: $LAYOUT";; esac
+		if [ "$BOOT" = "uefi" ] && [ "$LAYOUT" != "gpt" ]; then
+			die "UEFI boot requires a GPT partition table"
+		fi
+		if [ "$EXISTING_MODE" = "0" ]; then
+			while :; do
+				echo "Partitioning method:" >&2
+				echo "  1) Automatic partitioning (customize root/data sizes, swap and filesystems)" >&2
+				echo "  2) Manual partitioning / reuse existing partitions (use parted/fdisk/gdisk/sfdisk to manage the disk)" >&2
+				_pmode="$(ask "Select partitioning method [1/2] (default 1): " "1")"
+				case "$_pmode" in
+					2|manual|m)
+						if manual_partition_select; then
+							break
+						fi
+						echo "Manual partitioning cancelled; returning to automatic partitioning" >&2
+						;;
+					*)
+						EXISTING_MODE=0
+						break
+						;;
+				esac
+			done
+		fi
+		if [ "$EXISTING_MODE" = "0" ]; then
+			if [ "$DATA_FS" = "" ] && [ -z "$DATA_SIZE" ]; then
+				_yn="$(ask "Create a separate /data data partition? [y/N]: " "n")"
+				case "$_yn" in
+					y|Y|yes|YES)
+						DATA_SIZE="$(ask_valid_size "Data partition size (e.g. 2G; leave empty/rest to use remaining space): " "rest" 16 1 0 "Data partition")"
+						DATA_FS="$(ask_valid_fs "Data partition filesystem ext4/xfs/btrfs/vfat (default ext4): " "ext4" "Data partition" ext4 xfs btrfs vfat)"
+						;;
+				esac
+			fi
+			if [ -n "$DATA_FS" ] && [ -z "$DATA_SIZE" ]; then
+				DATA_SIZE="$(ask_valid_size "Data partition size (e.g. 2G; leave empty/rest to use remaining space): " "rest" 16 1 0 "Data partition")"
+			fi
+			if [ -n "$DATA_SIZE" ] && [ -z "$DATA_FS" ]; then
+				DATA_FS="$(ask_valid_fs "Data partition filesystem ext4/xfs/btrfs/vfat (default ext4): " "ext4" "Data partition" ext4 xfs btrfs vfat)"
+			fi
+			if [ -z "$ROOT_SIZE" ]; then
+				if [ -n "$DATA_SIZE" ]; then
+					ROOT_SIZE="$(ask_valid_size "Root partition size (e.g. 4G; leave empty for auto: 4G on large disks, otherwise automatic): " "" 64 1 1 "Root partition")"
+				else
+					ROOT_SIZE="$(ask_valid_size "Root partition size (e.g. 4G; leave empty/rest to use remaining space): " "rest" 64 1 0 "Root partition")"
+				fi
+			fi
+			if [ -z "$SWAP_SIZE" ]; then
+				SWAP_SIZE="$(ask_valid_size "SWAP partition size (optional, e.g. 1G; leave empty for none): " "" 1 0 1 "SWAP partition")"
+			fi
+			if [ "$BOOT" = "uefi" ] && [ "$EFI_SIZE_SET" = "0" ]; then
+				EFI_SIZE="$(ask_valid_size "EFI System Partition size (default 64M): " "$EFI_SIZE" 33 0 0 "EFI System Partition")"
+			fi
+		fi
+		if [ "$ROOT_FS_SET" = "0" ]; then
+			ROOT_FS="$(ask_valid_fs "Root partition filesystem ext4/xfs/btrfs (default $ROOT_FS): " "$ROOT_FS" "Root partition" ext4 xfs btrfs)"
+		fi
+		if [ "$EXISTING_MODE" = "1" ] && [ -n "$EXISTING_DATA" ] && [ -z "$DATA_FS" ]; then
+			DATA_FS="$(ask_valid_fs "Data partition filesystem ext4/xfs/btrfs/vfat (default ext4): " "ext4" "Data partition" ext4 xfs btrfs vfat)"
+		fi
+	fi
+fi
+
+# ---------- re-validate partitions/filesystems/tools after wizard ----------
+if [ -n "$EXISTING_ROOT" ]; then
+	EXISTING_MODE=1
 fi
 if [ -n "$EXISTING_DATA" ] || [ -n "$EXISTING_EFI" ] || [ -n "$EXISTING_SWAP" ]; then
-	[ "$EXISTING_MODE" = "1" ] || die "使用 --existing-data/--existing-efi/--existing-swap 时必须同时指定 --existing-root"
+	[ "$EXISTING_MODE" = "1" ] || die "Using --existing-data/--existing-efi/--existing-swap requires --existing-root"
+fi
+if [ "$EXISTING_MODE" = "1" ]; then
+	[ -n "$EXISTING_ROOT" ] || die "No root partition specified"
+	[ -b "$EXISTING_ROOT" ] || die "Root partition does not exist: $EXISTING_ROOT"
+	if [ -n "$EXISTING_DATA" ] && [ ! -b "$EXISTING_DATA" ]; then die "Data partition does not exist: $EXISTING_DATA"; fi
+	if [ -n "$EXISTING_EFI" ] && [ ! -b "$EXISTING_EFI" ]; then die "EFI partition does not exist: $EXISTING_EFI"; fi
+	if [ -n "$EXISTING_SWAP" ] && [ ! -b "$EXISTING_SWAP" ]; then die "Swap partition does not exist: $EXISTING_SWAP"; fi
+	if [ "$BOOT" = "uefi" ] && [ -z "$EXISTING_EFI" ]; then
+		die "UEFI mode with existing partitions requires --existing-efi"
+	fi
+	_seen_parts=""
+	for _ep in "$EXISTING_ROOT" "$EXISTING_DATA" "$EXISTING_EFI" "$EXISTING_SWAP"; do
+		[ -n "$_ep" ] || continue
+		case " $_seen_parts " in
+			*" $_ep "*) die "Existing partition cannot be used more than once: $_ep" ;;
+		esac
+		_seen_parts="$_seen_parts $_ep"
+	done
 fi
 
 # Normalise filesystem names and validate tools before touching any disk.
-ROOT_FS="$(norm_fs "$ROOT_FS")" || die "不支持的根分区文件系统: $ROOT_FS（可选 ext4/xfs/btrfs）"
-case "$ROOT_FS" in ext4|xfs|btrfs) ;; *) die "根分区不支持文件系统: $ROOT_FS（可选 ext4/xfs/btrfs）";; esac
+ROOT_FS="$(norm_fs "$ROOT_FS")" || die "Unsupported root filesystem: $ROOT_FS (choose ext4/xfs/btrfs)"
+case "$ROOT_FS" in ext4|xfs|btrfs) ;; *) die "Root partition does not support filesystem: $ROOT_FS (choose ext4/xfs/btrfs)";; esac
+if [ -z "$DATA_FS" ] && { [ -n "$DATA_SIZE" ] || [ -n "$EXISTING_DATA" ]; }; then
+	DATA_FS="ext4"
+fi
 if [ -n "$DATA_FS" ]; then
-	DATA_FS="$(norm_fs "$DATA_FS")" || die "不支持的数据分区文件系统: $DATA_FS（可选 ext4/xfs/btrfs/vfat）"
-fi
-if [ -n "$DATA_SIZE" ] && [ -z "$DATA_FS" ] && [ "$EXISTING_MODE" = "0" ]; then
-	DATA_FS="ext4"
-fi
-if [ -n "$EXISTING_DATA" ] && [ -z "$DATA_FS" ]; then
-	DATA_FS="ext4"
-fi
-if [ -n "$EXISTING_DATA" ] && [ ! -b "$EXISTING_DATA" ]; then
-	die "数据分区不存在: $EXISTING_DATA"
-fi
-if [ -n "$EXISTING_EFI" ] && [ ! -b "$EXISTING_EFI" ]; then
-	die "EFI 分区不存在: $EXISTING_EFI"
-fi
-if [ -n "$EXISTING_SWAP" ] && [ ! -b "$EXISTING_SWAP" ]; then
-	die "swap 分区不存在: $EXISTING_SWAP"
-fi
-if [ "$BOOT" = "uefi" ] && [ "$EXISTING_MODE" = "1" ] && [ -z "$EXISTING_EFI" ]; then
-	die "UEFI 模式使用已有分区时必须指定 --existing-efi"
+	DATA_FS="$(norm_fs "$DATA_FS")" || die "Unsupported data partition filesystem: $DATA_FS (choose ext4/xfs/btrfs/vfat)"
+	case "$DATA_FS" in ext4|xfs|btrfs|vfat) ;; *) die "Data partition does not support filesystem: $DATA_FS (choose ext4/xfs/btrfs/vfat)";; esac
 fi
 
 # Debian Live images ship GRUB install tools/modules; require them.
 if ! command -v grub-install >/dev/null 2>&1 && [ ! -x /usr/sbin/grub-install ] && [ ! -x /usr/bin/grub-install ]; then
-	die "缺少 grub-install，无法安装引导程序"
+	die "grub-install is missing; cannot install the bootloader"
 fi
 
 ROOT_TOOL="$(fs_tool "$ROOT_FS")"
@@ -617,53 +1398,6 @@ fi
 if [ -n "$SWAP_SIZE" ] || [ -n "$EXISTING_SWAP" ]; then
 	need_cmd mkswap
 fi
-
-# ---------- interactive wizard ----------
-if [ "$QUICK" = "0" ] && [ "$YES" = "0" ]; then
-	if [ "$LEGACY" = "1" ]; then
-		# Interactive invocation with positional disk: still offer wizard.
-		:
-	fi
-	if [ -t 0 ]; then
-		BOOT="$(ask "引导模式 bios/uefi (默认 $BOOT): " "$BOOT")"
-	fi
-	case "$BOOT" in bios|uefi) ;; *) die "无效引导模式: $BOOT";; esac
-	if [ "$BOOT" = "uefi" ]; then LAYOUT="gpt"; fi
-	if [ "$EXISTING_MODE" = "0" ]; then
-		if [ "$DATA_FS" = "" ] && [ -z "$DATA_SIZE" ]; then
-			_yn="$(ask "是否创建独立 /data 数据分区? [y/N]: " "n")"
-			case "$_yn" in y|Y|yes|YES) DATA_SIZE="rest"; DATA_FS="$(ask "数据分区文件系统 ext4/xfs/btrfs/vfat (默认 ext4): " "ext4")";; esac
-		fi
-		if [ "$ROOT_FS_SET" = "0" ]; then
-			ROOT_FS="$(ask "根分区文件系统 ext4/xfs/btrfs (默认 ext4): " "ext4")"
-		fi
-		if [ -z "$ROOT_SIZE" ]; then
-			if [ -n "$DATA_SIZE" ]; then
-				ROOT_SIZE="$(ask "根分区大小（如 4G，默认自动）: " "")"
-			else
-				ROOT_SIZE="$(ask "根分区大小（如 4G；留空/rest 使用剩余空间）: " "rest")"
-			fi
-		fi
-		if [ -n "$DATA_SIZE" ] && [ -z "$DATA_FS" ]; then
-			DATA_FS="$(ask "数据分区文件系统 ext4/xfs/btrfs/vfat (默认 ext4): " "ext4")"
-		fi
-		if [ -z "$SWAP_SIZE" ]; then
-			SWAP_SIZE="$(ask "SWAP 分区大小（可选，如 1G；留空不创建）: " "")"
-		fi
-	fi
-	ROOT_FS="$(norm_fs "$ROOT_FS")" || die "不支持的根分区文件系统: $ROOT_FS"
-	[ -n "$DATA_FS" ] && { DATA_FS="$(norm_fs "$DATA_FS")" || die "不支持的数据分区文件系统: $DATA_FS"; }
-fi
-
-# Re-validate filesystem tools after the interactive wizard.
-case "$ROOT_FS" in ext4|xfs|btrfs) ;; *) die "根分区不支持文件系统: $ROOT_FS（可选 ext4/xfs/btrfs）";; esac
-ROOT_TOOL="$(fs_tool "$ROOT_FS")"
-need_cmd "$ROOT_TOOL"
-if [ -n "$DATA_FS" ]; then
-	case "$DATA_FS" in ext4|xfs|btrfs|vfat) ;; *) die "不支持的数据分区文件系统: $DATA_FS";; esac
-	DATA_TOOL="$(fs_tool "$DATA_FS")"
-	need_cmd "$DATA_TOOL"
-fi
 if [ "$BOOT" = "uefi" ]; then
 	need_cmd mkfs.vfat
 fi
@@ -673,15 +1407,15 @@ USABLE_MIB=0
 TOTAL_MIB=0
 if [ "$EXISTING_MODE" = "0" ]; then
 	_disk_sectors="$(blockdev --getsz "$DISK" 2>/dev/null || true)"
-	is_uint "$_disk_sectors" || die "无法读取磁盘大小: $DISK"
+	is_uint "$_disk_sectors" || die "Cannot read disk size: $DISK"
 	TOTAL_MIB=$((_disk_sectors / 2048))
-	[ "$TOTAL_MIB" -ge 128 ] || die "磁盘过小（${TOTAL_MIB} MiB），至少需要 128 MiB"
-	USABLE_MIB=$((TOTAL_MIB - 2)) # 1 MiB 头部对齐 + 1 MiB 尾部保留
+	[ "$TOTAL_MIB" -ge 128 ] || die "Disk too small (${TOTAL_MIB} MiB); at least 128 MiB required"
+	USABLE_MIB=$((TOTAL_MIB - 2)) # 1 MiB head alignment + 1 MiB tail reserve
 	EFI_MIB=0
 	BIOSGRUB_MIB=0
 	if [ "$BOOT" = "uefi" ]; then
-		EFI_MIB="$(parse_size_mib "$EFI_SIZE")" || die "无效 EFI 分区大小: $EFI_SIZE"
-		is_uint "$EFI_MIB" && [ "$EFI_MIB" -ge 33 ] || die "EFI 分区大小至少为 33M（推荐 64M）"
+		EFI_MIB="$(parse_size_mib "$EFI_SIZE")" || die "Invalid EFI partition size: $EFI_SIZE"
+		is_uint "$EFI_MIB" && [ "$EFI_MIB" -ge 33 ] || die "EFI partition must be at least 33M (64M recommended)"
 	elif [ "$LAYOUT" = "gpt" ]; then
 		BIOSGRUB_MIB=2
 	fi
@@ -698,75 +1432,101 @@ if [ "$EXISTING_MODE" = "0" ]; then
 		fi
 	fi
 	ROOT_MIB_RAW="$ROOT_SIZE"
-	ROOT_MIB="$(parse_size_mib "$ROOT_SIZE")" || die "无效根分区大小: $ROOT_SIZE"
+	ROOT_MIB="$(parse_size_mib "$ROOT_SIZE")" || die "Invalid root partition size: $ROOT_SIZE"
 	DATA_MIB="0"
 	if [ "$DATA_REQ" = "1" ]; then
-		DATA_MIB="$(parse_size_mib "$DATA_SIZE")" || die "无效数据分区大小: $DATA_SIZE"
+		DATA_MIB="$(parse_size_mib "$DATA_SIZE")" || die "Invalid data partition size: $DATA_SIZE"
 	fi
 	SWAP_MIB="0"
 	if [ -n "$SWAP_SIZE" ]; then
-		SWAP_MIB="$(parse_size_mib "$SWAP_SIZE")" || die "无效 swap 大小: $SWAP_SIZE"
-		[ "$SWAP_MIB" != "rest" ] || die "swap 分区不支持 rest/all，请指定具体大小"
-		[ "$SWAP_MIB" -gt 0 ] || die "无效 swap 大小: $SWAP_SIZE"
+		SWAP_MIB="$(parse_size_mib "$SWAP_SIZE")" || die "Invalid swap size: $SWAP_SIZE"
+		[ "$SWAP_MIB" != "rest" ] || die "Swap partition does not support rest/all; specify a fixed size"
+		[ "$SWAP_MIB" -gt 0 ] || die "Invalid swap size: $SWAP_SIZE"
 	fi
 	REST_COUNT=0
 	[ "$ROOT_MIB" = "rest" ] && REST_COUNT=$((REST_COUNT+1))
 	[ "$DATA_MIB" = "rest" ] && REST_COUNT=$((REST_COUNT+1))
-	[ "$REST_COUNT" -le 1 ] || die "根分区与数据分区不能同时使用剩余空间，请为其中一个指定具体大小"
+	[ "$REST_COUNT" -le 1 ] || die "Root and data partitions cannot both use remaining space; specify a fixed size for one"
 	FIXED=0
 	[ "$ROOT_MIB" != "rest" ] && FIXED=$((FIXED + ROOT_MIB))
 	[ "$DATA_MIB" != "rest" ] && FIXED=$((FIXED + DATA_MIB))
 	FIXED=$((FIXED + EFI_MIB + BIOSGRUB_MIB + SWAP_MIB))
-	[ "$FIXED" -le "$USABLE_MIB" ] || die "分区总大小超过磁盘可用空间（可用 ${USABLE_MIB} MiB，已分配 ${FIXED} MiB）"
+	[ "$FIXED" -le "$USABLE_MIB" ] || die "Partition layout exceeds available disk space (available ${USABLE_MIB} MiB, allocated ${FIXED} MiB)"
 	if [ "$ROOT_MIB" = "rest" ]; then
 		ROOT_MIB=$((USABLE_MIB - FIXED))
-		[ "$ROOT_MIB" -gt 0 ] || die "没有剩余空间分配给根分区"
+		[ "$ROOT_MIB" -gt 0 ] || die "No remaining space for the root partition"
 	fi
 	if [ "$DATA_MIB" = "rest" ]; then
 		DATA_MIB=$((USABLE_MIB - FIXED))
-		[ "$DATA_MIB" -gt 0 ] || die "没有剩余空间分配给 /data 数据分区"
+		[ "$DATA_MIB" -gt 0 ] || die "No remaining space for the /data partition"
 	fi
-	if [ "$ROOT_MIB" -lt 64 ]; then die "根分区至少需要 64 MiB"; fi
-	if [ "$DATA_REQ" = "1" ] && [ "$DATA_MIB" -lt 16 ]; then die "数据分区至少需要 16 MiB"; fi
+	if [ "$ROOT_MIB" -lt 64 ]; then die "Root partition must be at least 64 MiB (got ${ROOT_MIB} MiB from '${ROOT_MIB_RAW}'; use a G/M suffix, e.g. 4G)"; fi
+	if [ "$DATA_REQ" = "1" ] && [ "$DATA_MIB" -lt 16 ]; then die "Data partition must be at least 16 MiB (got ${DATA_MIB} MiB from '${DATA_SIZE}'; use a G/M suffix, e.g. 2G)"; fi
 	USED=$((ROOT_MIB + DATA_MIB + EFI_MIB + BIOSGRUB_MIB + SWAP_MIB))
-	[ "$USED" -le "$USABLE_MIB" ] || die "分区布局超出磁盘容量"
+	[ "$USED" -le "$USABLE_MIB" ] || die "Partition layout exceeds disk capacity"
 fi
 
 # Plan network configuration (DHCP/static per NIC) before confirmation.
 setup_network_plan
 
+# After network configuration, check connectivity by pinging github.com.
+# Interactive mode offers public key lookup only when github.com is reachable;
+# explicit --ssh-key-source values are fetched non-interactively (and fail fast).
+if [ -s "$SSH_ARGS_FILE" ]; then
+	if network_ping_github; then
+		info "Network connectivity check: ping github.com succeeded; fetching SSH public keys..."
+	else
+		die "Network connectivity check failed: cannot ping github.com; SSH public key lookup requires internet access"
+	fi
+	while IFS= read -r _sk_arg || [ -n "$_sk_arg" ]; do
+		[ -n "$_sk_arg" ] || continue
+		fetch_ssh_keys "$_sk_arg" || die "Failed to fetch SSH public keys from source: $_sk_arg"
+	done < "$SSH_ARGS_FILE"
+elif [ "$YES" = "0" ] && [ -t 0 ]; then
+	if network_ping_github; then
+		info "Network connectivity check: ping github.com succeeded; public key lookup is available."
+		prompt_public_key_sources
+	else
+		info "Network connectivity check: ping github.com failed; skipping root SSH public key lookup."
+	fi
+fi
+
+# Ask for the installed system root password in interactive mode.
+if [ "$YES" = "0" ] && [ -t 0 ] && [ -z "$ROOT_PASSWORD" ]; then
+	prompt_root_password
+fi
+
 # ---------- confirmation ----------
 if [ "$YES" = "0" ]; then
 	if [ "$EXISTING_MODE" = "0" ]; then
-		info "即将安装 VirtAgentOS 到 $DISK，该磁盘上的所有数据将被清空。"
-		info "  引导: $BOOT / $LAYOUT / GRUB"
-		info "  根分区: ${ROOT_MIB} MiB, $ROOT_FS, 挂载 /"
-		if [ "$DATA_REQ" = "1" ]; then info "  数据分区: ${DATA_MIB} MiB, $DATA_FS, 挂载 /data"; else info "  数据分区: 无（/data 位于根分区）"; fi
+		info "WARNING: VirtAgentOS will be installed to $DISK. All data on this disk will be erased."
+		info "  Boot: $BOOT / $LAYOUT / GRUB"
+		info "  Root partition: ${ROOT_MIB} MiB, $ROOT_FS, mounted at /"
+		if [ "$DATA_REQ" = "1" ]; then info "  Data partition: ${DATA_MIB} MiB, $DATA_FS, mounted at /data"; else info "  Data partition: none (/data is on the root partition)"; fi
 		[ "$SWAP_MIB" -gt 0 ] && info "  swap: ${SWAP_MIB} MiB"
-		[ "$EFI_MIB" -gt 0 ] && info "  EFI 分区: ${EFI_MIB} MiB (vfat), 挂载 /boot/efi"
+		[ "$EFI_MIB" -gt 0 ] && info "  EFI partition: ${EFI_MIB} MiB (vfat), mounted at /boot/efi"
+		info "  root password: $([ -n "$ROOT_PASSWORD" ] && echo 'set' || echo 'keep image default')"
+		print_ssh_key_summary
 		print_net_summary
 	else
-		info "即将使用已有分区安装 VirtAgentOS（分区将被格式化，原有数据将丢失）:"
-		info "  根分区: $EXISTING_ROOT ($ROOT_FS)"
-		[ -n "$EXISTING_DATA" ] && info "  数据分区: $EXISTING_DATA ($DATA_FS)"
-		[ -n "$EXISTING_EFI" ] && info "  EFI 分区: $EXISTING_EFI"
-		[ -n "$EXISTING_SWAP" ] && info "  swap 分区: $EXISTING_SWAP"
+		info "WARNING: VirtAgentOS will be installed to existing partitions (selected partitions will be formatted and data erased):"
+		info "  Root partition: $EXISTING_ROOT ($ROOT_FS)"
+		[ -n "$EXISTING_DATA" ] && info "  Data partition: $EXISTING_DATA ($DATA_FS)"
+		[ -n "$EXISTING_EFI" ] && info "  EFI partition: $EXISTING_EFI"
+		[ -n "$EXISTING_SWAP" ] && info "  Swap partition: $EXISTING_SWAP"
+		info "  root password: $([ -n "$ROOT_PASSWORD" ] && echo 'set' || echo 'keep image default')"
+		print_ssh_key_summary
 		print_net_summary
 	fi
-	printf '输入 yes 继续: '
+	printf 'Type yes to continue: '
 	read -r _answer || _answer=""
 	if [ "$_answer" != "yes" ]; then
-		echo "已取消安装"
+		echo "Installation cancelled"
 		exit 0
 	fi
 fi
 
 # ---------- helpers for block devices / cleanup ----------
-part_dev() {
-	_dev="$1"; _n="$2"
-	if [ -b "${_dev}p${_n}" ]; then echo "${_dev}p${_n}"; else echo "${_dev}${_n}"; fi
-}
-
 wait_part() {
 	_dev="$1"; _n="$2"; _i=0
 	while [ "$_i" -lt 20 ]; do
@@ -799,7 +1559,7 @@ cleanup() {
 	if mountpoint -q "$TARGET_MNT" 2>/dev/null || grep -q " $TARGET_MNT " /proc/mounts 2>/dev/null; then
 		umount "$TARGET_MNT" 2>/dev/null
 	fi
-	rm -rf "$NET_STAGE" "$NET_ARGS_FILE" 2>/dev/null
+	rm -rf "$NET_STAGE" "$NET_ARGS_FILE" "$SSH_ARGS_FILE" "$SSH_KEYS_FILE" /tmp/virtagent-ssh-fetch.$$ 2>/dev/null
 }
 trap cleanup EXIT INT TERM
 
@@ -809,9 +1569,9 @@ if [ "$EXISTING_MODE" = "1" ]; then
 	DATA_PART="$EXISTING_DATA"
 	EFI_PART="$EXISTING_EFI"
 	SWAP_PART="$EXISTING_SWAP"
-	info "[1/6] 使用已有分区（根: $ROOT_PART${DATA_PART:+，数据: $DATA_PART}${EFI_PART:+，EFI: $EFI_PART}）"
+	info "[1/6] Using existing partitions (root: $ROOT_PART${DATA_PART:+, data: $DATA_PART}${EFI_PART:+, EFI: $EFI_PART})"
 else
-	info "[1/6] 创建分区表 ($LAYOUT, 引导: $BOOT)"
+	info "[1/6] Creating partition table ($LAYOUT, boot: $BOOT)"
 	unmount_disk
 	if command -v swapoff >/dev/null 2>&1; then
 		for _p in "$DISK"?* "${DISK}p"*; do
@@ -864,7 +1624,7 @@ else
 	fi
 	if ! sfdisk --force --unit S "$DISK" < "$SFSCRIPT" >> "$LOG" 2>&1; then
 		rm -f "$SFSCRIPT"
-		die "sfdisk 分区失败"
+		die "sfdisk partitioning failed"
 	fi
 	rm -f "$SFSCRIPT"
 	sync
@@ -873,25 +1633,25 @@ else
 	sleep 1
 	EFI_PART=""
 	[ "${EFI_NUM:-}" != "" ] && EFI_PART="$(wait_part "$DISK" "$EFI_NUM")" || true
-	[ "${EFI_NUM:-}" != "" ] && [ -z "$EFI_PART" ] && die "无法定位 EFI 分区"
-	ROOT_PART="$(wait_part "$DISK" "$ROOT_NUM")" || die "无法定位根分区"
+	[ "${EFI_NUM:-}" != "" ] && [ -z "$EFI_PART" ] && die "Unable to locate EFI partition"
+	ROOT_PART="$(wait_part "$DISK" "$ROOT_NUM")" || die "Unable to locate root partition"
 	DATA_PART=""
 	[ "${DATA_NUM:-}" != "" ] && DATA_PART="$(wait_part "$DISK" "$DATA_NUM")" || true
-	[ "${DATA_NUM:-}" != "" ] && [ -z "$DATA_PART" ] && die "无法定位数据分区"
+	[ "${DATA_NUM:-}" != "" ] && [ -z "$DATA_PART" ] && die "Unable to locate data partition"
 	SWAP_PART=""
 	[ "${SWAP_NUM:-}" != "" ] && SWAP_PART="$(wait_part "$DISK" "$SWAP_NUM")" || true
-	[ "${SWAP_NUM:-}" != "" ] && [ -z "$SWAP_PART" ] && die "无法定位 swap 分区"
-	info "  根分区: $ROOT_PART (${ROOT_MIB} MiB, $ROOT_FS)"
-	[ -n "$DATA_PART" ] && info "  数据分区: $DATA_PART (${DATA_MIB} MiB, $DATA_FS)"
-	[ -n "$EFI_PART" ] && info "  EFI 分区: $EFI_PART (${EFI_MIB} MiB, vfat)"
-	[ -n "$SWAP_PART" ] && info "  swap 分区: $SWAP_PART (${SWAP_MIB} MiB)"
+	[ "${SWAP_NUM:-}" != "" ] && [ -z "$SWAP_PART" ] && die "Unable to locate swap partition"
+	info "  Root partition: $ROOT_PART (${ROOT_MIB} MiB, $ROOT_FS)"
+	[ -n "$DATA_PART" ] && info "  Data partition: $DATA_PART (${DATA_MIB} MiB, $DATA_FS)"
+	[ -n "$EFI_PART" ] && info "  EFI partition: $EFI_PART (${EFI_MIB} MiB, vfat)"
+	[ -n "$SWAP_PART" ] && info "  Swap partition: $SWAP_PART (${SWAP_MIB} MiB)"
 fi
 
 # ---------- formatting ----------
-info "[2/6] 格式化分区"
+info "[2/6] Formatting partitions"
 for _p in "$ROOT_PART" "$DATA_PART" "$EFI_PART" "$SWAP_PART"; do
 	[ -n "$_p" ] || continue
-	[ -b "$_p" ] || die "分区设备不存在: $_p"
+	[ -b "$_p" ] || die "Partition device does not exist: $_p"
 	umount "$_p" 2>/dev/null || true
 done
 if command -v wipefs >/dev/null 2>&1; then
@@ -921,49 +1681,49 @@ format_fs() {
 	return 0
 }
 
-format_fs "$ROOT_FS" "$ROOT_PART" "VA-ROOT" 1 || die "格式化根分区失败 ($ROOT_FS)"
+format_fs "$ROOT_FS" "$ROOT_PART" "VA-ROOT" 1 || die "Failed to format root partition ($ROOT_FS)"
 ROOT_UUID="$(blkid -s UUID -o value "$ROOT_PART" 2>/dev/null || true)"
-[ -n "$ROOT_UUID" ] || die "无法读取根分区 UUID"
+[ -n "$ROOT_UUID" ] || die "Unable to read root partition UUID"
 if [ -n "$DATA_PART" ]; then
-	format_fs "$DATA_FS" "$DATA_PART" "VA-DATA" 0 || die "格式化数据分区失败 ($DATA_FS)"
+	format_fs "$DATA_FS" "$DATA_PART" "VA-DATA" 0 || die "Failed to format data partition ($DATA_FS)"
 	DATA_UUID="$(blkid -s UUID -o value "$DATA_PART" 2>/dev/null || true)"
-	[ -n "$DATA_UUID" ] || die "无法读取数据分区 UUID"
+	[ -n "$DATA_UUID" ] || die "Unable to read data partition UUID"
 fi
 if [ -n "$EFI_PART" ]; then
-	mkfs.vfat -F 32 -n "VIRTAGTOS" "$EFI_PART" >>"$LOG" 2>&1 || die "格式化 EFI 分区失败"
+	mkfs.vfat -F 32 -n "VIRTAGTOS" "$EFI_PART" >>"$LOG" 2>&1 || die "Failed to format EFI partition"
 	EFI_UUID="$(blkid -s UUID -o value "$EFI_PART" 2>/dev/null || true)"
 fi
 if [ -n "$SWAP_PART" ]; then
-	mkswap -L "VA-SWAP" "$SWAP_PART" >>"$LOG" 2>&1 || die "格式化 swap 分区失败"
+	mkswap -L "VA-SWAP" "$SWAP_PART" >>"$LOG" 2>&1 || die "Failed to format swap partition"
 	SWAP_UUID="$(blkid -s UUID -o value "$SWAP_PART" 2>/dev/null || true)"
 fi
 
 # ---------- mount target filesystems ----------
-info "[3/6] 挂载目标分区"
+info "[3/6] Mounting target partitions"
 mkdir -p "$TARGET_MNT"
-mount "$ROOT_PART" "$TARGET_MNT" >>"$LOG" 2>&1 || die "挂载根分区失败"
+mount "$ROOT_PART" "$TARGET_MNT" >>"$LOG" 2>&1 || die "Failed to mount root partition"
 if [ -n "$DATA_PART" ]; then
 	mkdir -p "$DATA_MNT"
-	mount "$DATA_PART" "$DATA_MNT" >>"$LOG" 2>&1 || die "挂载数据分区失败"
+	mount "$DATA_PART" "$DATA_MNT" >>"$LOG" 2>&1 || die "Failed to mount data partition"
 	DATA_MOUNTED=1
 else
 	mkdir -p "$DATA_MNT"
 fi
 if [ -n "$EFI_PART" ]; then
 	mkdir -p "$EFI_MNT"
-	mount "$EFI_PART" "$EFI_MNT" >>"$LOG" 2>&1 || die "挂载 EFI 分区失败"
+	mount "$EFI_PART" "$EFI_MNT" >>"$LOG" 2>&1 || die "Failed to mount EFI partition"
 	EFI_MOUNTED=1
 fi
 
 # ---------- copy root filesystem ----------
-info "[4/6] 复制系统文件 (排除运行时目录)..."
+info "[4/6] Copying system files (excluding runtime directories)..."
 cd /
 tar -cf - \
 	--exclude=./proc --exclude=./sys --exclude=./dev --exclude=./run \
 	--exclude=./tmp --exclude=./mnt --exclude=./media --exclude=./lost+found \
 	--exclude=./data \
 	--exclude=./var/lib/virtagentos --exclude=./var/log/virtagentd.log \
-	--exclude=./var/run . 2>/dev/null | tar -xf - -C "$TARGET_MNT" || die "复制系统文件失败"
+	--exclude=./var/run . 2>/dev/null | tar -xf - -C "$TARGET_MNT" || die "Failed to copy system files"
 mkdir -p "$TARGET_MNT/proc" "$TARGET_MNT/sys" "$TARGET_MNT/dev" "$TARGET_MNT/run" \
 	"$TARGET_MNT/tmp" "$TARGET_MNT/mnt" "$TARGET_MNT/media" "$TARGET_MNT/data" \
 	"$TARGET_MNT/boot/grub" \
@@ -1005,6 +1765,17 @@ mkdir -p "$TARGET_MNT/etc"
 } > "$FSTAB"
 chmod 0644 "$FSTAB"
 
+# ---------- root password ----------
+if [ -n "$ROOT_PASSWORD" ]; then
+	info "Setting root password..."
+	if ! printf 'root:%s\n' "$ROOT_PASSWORD" | chroot "$TARGET_MNT" /usr/sbin/chpasswd >>"$LOG" 2>&1; then
+		die "Failed to set root password"
+	fi
+fi
+
+# ---------- root SSH authorized keys (fetched after network connectivity check) ----------
+apply_ssh_authorized_keys
+
 # Preserve essential /var/run (and /var/lock) compatibility symlinks even though
 # runtime paths are excluded from the tar copy.
 if [ -d "$TARGET_MNT/var" ]; then
@@ -1016,7 +1787,7 @@ fi
 apply_network_config
 
 # ---------- bootloader ----------
-info "[5/6] 安装引导程序"
+info "[5/6] Installing bootloader"
 
 # Determine kernel/initrd paths inside the installed root.
 KERNEL_REL=""
@@ -1037,7 +1808,7 @@ for _i in "$TARGET_MNT"/boot/initrd.img-*; do
 	break
 done
 if [ -z "$INITRD_REL" ] && [ -f "$TARGET_MNT/boot/initrd" ]; then INITRD_REL="/boot/initrd"; fi
-[ -n "$KERNEL_REL" ] || die "在目标系统中未找到内核镜像 (/boot/vmlinuz 或 /boot/vmlinuz-*)"
+[ -n "$KERNEL_REL" ] || die "Kernel image not found in target system (/boot/vmlinuz or /boot/vmlinuz-*)"
 
 GRUB_ROOT_SPEC="UUID=$ROOT_UUID"
 
@@ -1080,9 +1851,9 @@ EOF
 	# Bind-mount pseudo filesystems so grub-install/grub-probe work inside chroot.
 	mkdir -p "$TARGET_MNT/dev" "$TARGET_MNT/proc" "$TARGET_MNT/sys"
 	[ -e "$TARGET_MNT/etc/mtab" ] || ln -sf /proc/mounts "$TARGET_MNT/etc/mtab"
-	mount -o bind /dev "$TARGET_MNT/dev" >>"$LOG" 2>&1 || die "挂载 /dev 到目标系统失败"
-	mount -o bind /proc "$TARGET_MNT/proc" >>"$LOG" 2>&1 || die "挂载 /proc 到目标系统失败"
-	mount -o bind /sys "$TARGET_MNT/sys" >>"$LOG" 2>&1 || die "挂载 /sys 到目标系统失败"
+	mount -o bind /dev "$TARGET_MNT/dev" >>"$LOG" 2>&1 || die "Failed to bind mount /dev to target system"
+	mount -o bind /proc "$TARGET_MNT/proc" >>"$LOG" 2>&1 || die "Failed to bind mount /proc to target system"
+	mount -o bind /sys "$TARGET_MNT/sys" >>"$LOG" 2>&1 || die "Failed to bind mount /sys to target system"
 	CHROOT_MOUNTED=1
 	GRUB_TARGET_SCRIPT="/tmp/.virtagent-grub-install.$$"
 	if [ "$BOOT" = "uefi" ]; then
@@ -1106,7 +1877,7 @@ EOF
 	mv "$GRUB_TARGET_SCRIPT" "$TARGET_MNT/tmp/.virtagent-grub-install"
 	if ! chroot "$TARGET_MNT" /bin/sh /tmp/.virtagent-grub-install >>"$LOG" 2>&1; then
 		rm -f "$TARGET_MNT/tmp/.virtagent-grub-install"
-		die "GRUB 引导安装失败（$BOOT）"
+		die "GRUB bootloader installation failed ($BOOT)"
 	fi
 	rm -f "$TARGET_MNT/tmp/.virtagent-grub-install"
 	# Prefer update-grub on Debian so future kernel updates are consistent,
@@ -1121,22 +1892,41 @@ EOF
 		write_grub_cfg
 	fi
 	if [ "$BOOT" = "uefi" ]; then
-		[ -f "$EFI_MNT/EFI/BOOT/BOOTX64.EFI" ] || [ -f "$EFI_MNT/EFI/virtagentos/grubx64.efi" ] || die "ESP 中缺少 UEFI 引导文件"
+		[ -f "$EFI_MNT/EFI/BOOT/BOOTX64.EFI" ] || [ -f "$EFI_MNT/EFI/virtagentos/grubx64.efi" ] || die "Missing UEFI boot files in ESP"
 	else
-		[ -f "$TARGET_MNT/boot/grub/i386-pc/core.img" ] || [ -f "$TARGET_MNT/boot/grub/i386-pc/normal.mod" ] || die "GRUB BIOS 文件未正确安装"
+		[ -f "$TARGET_MNT/boot/grub/i386-pc/core.img" ] || [ -f "$TARGET_MNT/boot/grub/i386-pc/normal.mod" ] || die "GRUB BIOS files were not installed correctly"
 	fi
 
 # ---------- finish ----------
-info "[6/6] 同步数据并完成安装"
+info "[6/6] Syncing data and finishing installation"
 sync
 cleanup
 trap - EXIT INT TERM
 
-info "安装完成。"
+info "Installation complete."
 if [ -n "$DATA_PART" ]; then
-	info "系统分区: $ROOT_PART ($ROOT_FS) -> /，数据分区: $DATA_PART ($DATA_FS) -> /data"
+	info "System partition: $ROOT_PART ($ROOT_FS) -> /, data partition: $DATA_PART ($DATA_FS) -> /data"
 else
-	info "系统分区: $ROOT_PART ($ROOT_FS) -> /（/data 位于系统分区）"
+	info "System partition: $ROOT_PART ($ROOT_FS) -> / (/data is on the system partition)"
 fi
-info "引导模式: $BOOT / $LAYOUT; 请从 $DISK 启动。"
-info "首次启动后访问 http://<主机IP>:8080，默认账号 admin / virtagent123。"
+info "Boot mode: $BOOT / $LAYOUT; boot from $DISK."
+[ -n "$PRIMARY_NIC" ] && info "Primary NIC: $PRIMARY_NIC"
+if [ -n "$ROOT_PASSWORD" ]; then
+	info "root password: set"
+else
+	info "root password: keep image default"
+fi
+if [ "$SSH_KEY_COUNT" -gt 0 ]; then
+	info "root SSH authorized keys: ${SSH_KEY_COUNT} key(s) from ${SSH_KEY_SOURCES_DESC}"
+fi
+info "After first boot, open http://<host-IP>:8080; default web admin account: admin / virtagent123."
+
+if [ "$REBOOT" = "1" ]; then
+	info "Installation complete. Rebooting into the installed system in 2 seconds..."
+	info "Remove the installation media (ISO/USB) if your firmware boots removable media first."
+	sync
+	sleep 2
+	reboot || info "Automatic reboot failed; run reboot manually"
+else
+	info "Automatic reboot disabled (--no-reboot); run reboot and boot from $DISK."
+fi

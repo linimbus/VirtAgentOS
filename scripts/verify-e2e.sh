@@ -163,7 +163,13 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$API/files"); [ "$code" = "401" ]
 curl -s -X DELETE -H "$AUTH" "$API/files?path=e2e-files" >/dev/null 2>&1 || true
 curl -s -X DELETE -H "$AUTH" "$API/files?path=e2e-iso" >/dev/null 2>&1 || true
 code=$(curl -s -o "$TMPDIR/files-root.json" -w '%{http_code}' -H "$AUTH" "$API/files")
-if [ "$code" = "200" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["root"].endswith("/data") and d["path"]==""' "$TMPDIR/files-root.json" 2>/dev/null; then ok "file list root is /data"; else bad "file list root: $(head -c 200 "$TMPDIR/files-root.json")"; fi
+if [ "$code" = "200" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["root"].endswith("/data") and d["path"]=="" and d["diskUsage"]["totalBytes"]>0 and 0<=d["diskUsage"]["usagePercent"]<=100' "$TMPDIR/files-root.json" 2>/dev/null; then ok "file list root is /data with disk usage"; else bad "file list root: $(head -c 300 "$TMPDIR/files-root.json")"; fi
+code=$(curl -s -o "$TMPDIR/files-usage.json" -w '%{http_code}' -H "$AUTH" "$API/files/usage?path=e2e-files")
+if [ "$code" = "404" ] || [ "$code" = "400" ]; then ok "file usage rejects missing path"; else bad "file usage missing path -> $code"; fi
+code=$(curl -s -o "$TMPDIR/files-usage.json" -w '%{http_code}' -H "$AUTH" "$API/files/usage")
+if [ "$code" = "200" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["totalBytes"]>0 and d["usedBytes"]<=d["totalBytes"] and 0<=d["usagePercent"]<=100 and "path" in d' "$TMPDIR/files-usage.json" 2>/dev/null; then ok "file usage endpoint returns disk space usage"; else bad "file usage endpoint: $(head -c 300 "$TMPDIR/files-usage.json")"; fi
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$API/files/usage?path=../etc")
+[ "$code" = "400" ] || [ "$code" = "403" ] && ok "file usage path escape rejected ($code)" || bad "file usage path escape -> $code"
 for badp in '../etc/passwd' '%2Fetc%2Fpasswd' '/etc/passwd' 'a/../../etc/passwd'; do
   code=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$API/files?path=$badp")
   [ "$code" = "400" ] || [ "$code" = "403" ] && ok "file path escape rejected: $badp ($code)" || bad "file path escape $badp -> $code"
@@ -223,6 +229,11 @@ echo "===== 6. networks / tasks / events / audit ====="
 VCMD network list --json | grep 'va-br0' >/dev/null && ok "network list has va-br0" || bad "network list"
 VCMD network create --name va-br1 --cidr 192.168.201.1/24 >/dev/null 2>&1 && ok "network create" || bad "network create"
 VCMD network delete va-br1 >/dev/null 2>&1 && ok "network delete" || bad "network delete"
+code=$(curl -s -o "$TMPDIR/pci.json" -w '%{http_code}' -H "$AUTH" "$API/pci")
+if [ "$code" = "200" ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d.get("devices"),list) and "iommuEnabled" in d and "vfioAvailable" in d' "$TMPDIR/pci.json" 2>/dev/null; then ok "PCI passthrough device list API"; else bad "PCI list API: $(head -c 300 "$TMPDIR/pci.json")"; fi
+code=$(curl -s -o /dev/null -w '%{http_code}' "$API/pci"); [ "$code" = "401" ] && ok "unauth /pci -> 401" || bad "unauth /pci -> $code"
+out=$(VCMD vm create --name pci-bad --disk 1G --pci bogus 2>&1 || true)
+printf '%s' "$out" | grep -q '无效 PCI 设备地址\|不存在或不可直通' && ok "vm create rejects invalid PCI address" || bad "vm create invalid PCI address: $out"
 VCMD task list --json | grep 'vm.create' >/dev/null && ok "task list" || bad "task list"
 VCMD system events --json | grep 'vm.created' >/dev/null && ok "events list" || bad "events list"
 VCMD system audit --json | grep 'vm.create' >/dev/null && ok "audit list" || bad "audit list"

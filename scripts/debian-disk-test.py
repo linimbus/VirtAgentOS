@@ -133,7 +133,7 @@ class Checker:
         return 0 if self.f == 0 else 1
 
 
-def verify_mode(image, mode, ck, version, persistence=False):
+def verify_mode(image, mode, ck, version, persistence=False, expect_wifi=False):
     vm = None
     try:
         vm = DiskVM(image, mode)
@@ -148,9 +148,9 @@ def verify_mode(image, mode, ck, version, persistence=False):
         ck.check('ID=debian' in rel and 'VERSION_ID="13"' in rel, "%s: Debian 13 (Trixie)" % mode, rel)
         un = vm.run("uname -r")
         ck.check(re.search(r"6\.12\.\d+.*amd64", un) is not None, "%s: Linux 6.12 LTS kernel" % mode, un)
-        svc = vm.run("systemctl is-active virtagentd libvirtd ssh systemd-networkd systemd-resolved")
+        svc = vm.run("systemctl is-active virtagentd libvirtd ssh NetworkManager systemd-resolved")
         ck.check([x.strip() for x in svc.splitlines() if x.strip()] == ["active"] * 5,
-                 "%s: systemd services active" % mode, svc)
+                 "%s: systemd services active (virtagentd/libvirtd/ssh/NetworkManager/resolved)" % mode, svc)
         failed = vm.run("systemctl --no-pager --failed --plain", 30)
         ck.check("0 loaded units listed" in failed, "%s: no failed systemd units" % mode, failed)
         health = vm.run("curl -s http://127.0.0.1:8080/api/v1/health")
@@ -166,6 +166,27 @@ def verify_mode(image, mode, ck, version, persistence=False):
         ck.check("Setting up virtagentos" in inst, "%s: apt reinstall/upgrade works" % mode, inst)
         cli = vm.run("virtagent --server http://127.0.0.1:8080 login -u admin -p virtagent123 >/dev/null && virtagent --server http://127.0.0.1:8080 vm list")
         ck.check("暂无虚拟机" in cli or "NAME" in cli or '"vms"' in cli, "%s: CLI login + vm list works" % mode, cli)
+        if expect_wifi:
+            wifi = vm.run(
+                "for p in firmware-iwlwifi firmware-atheros firmware-realtek firmware-brcm80211 firmware-mediatek firmware-misc-nonfree firmware-libertas firmware-ti-connectivity firmware-zd1211 atmel-firmware wireless-regdb wpasupplicant iw rfkill; do "
+                "dpkg-query -W -f='${Status}' $p 2>/dev/null | grep -q 'install ok installed' || echo MISSING_PKG:$p; done; "
+                "for d in /lib/firmware/iwlwifi-*.ucode /lib/firmware/ath10k /lib/firmware/ath11k /lib/firmware/ath12k /lib/firmware/rtw88 /lib/firmware/rtw89 /lib/firmware/rtlwifi /lib/firmware/mediatek /lib/firmware/brcm /lib/firmware/mrvl /lib/firmware/regulatory.db; do "
+                "ls -d $d >/dev/null 2>&1 || echo MISSING_FW:$d; done; "
+                "for t in wpa_supplicant wpa_cli iw rfkill nmcli; do command -v $t >/dev/null 2>&1 || echo MISSING_TOOL:$t; done; "
+                "for m in iwlwifi mt7921e ath11k_pci rtw89_pci brcmfmac; do modinfo $m >/dev/null 2>&1 || echo MISSING_MOD:$m; done; "
+                "echo WIFI_DONE", 90)
+            ck.check("WIFI_DONE" in wifi and "MISSING_" not in wifi,
+                     "%s: WiFi disk release has NetworkManager/nmcli + mainstream WiFi firmware/modules/tools" % mode, wifi)
+        else:
+            absent = vm.run(
+                "for p in firmware-iwlwifi firmware-atheros firmware-realtek firmware-brcm80211 firmware-mediatek firmware-misc-nonfree firmware-libertas firmware-ti-connectivity firmware-zd1211 atmel-firmware wireless-regdb wpasupplicant iw rfkill; do "
+                "dpkg-query -W -f='${Status}' $p 2>/dev/null | grep -q 'install ok installed' && echo PRESENT_PKG:$p; done; "
+                "ls /lib/firmware/iwlwifi-*.ucode >/dev/null 2>&1 && echo PRESENT_FW:iwlwifi; "
+                "for t in wpa_supplicant wpa_cli iw rfkill; do command -v $t >/dev/null 2>&1 && echo PRESENT_TOOL:$t; done; "
+                "command -v nmcli >/dev/null 2>&1 || echo MISSING_NMCLI; "
+                "echo WIFI_STD_DONE", 60)
+            ck.check("WIFI_STD_DONE" in absent and "PRESENT_" not in absent and "MISSING_NMCLI" not in absent,
+                     "%s: standard disk release has NetworkManager/nmcli and excludes WiFi firmware/tools" % mode, absent)
         if persistence:
             vm.run("echo persisted-$(date +%s) > /root/virtagentos-persist-marker; sync", 30)
             marker = vm.run("cat /root/virtagentos-persist-marker").strip()
@@ -200,6 +221,7 @@ def main():
     ap.add_argument("--skip-bios", action="store_true")
     ap.add_argument("--skip-uefi", action="store_true")
     ap.add_argument("--skip-persistence", action="store_true")
+    ap.add_argument("--wifi", action="store_true", help="expect the separate WiFi release (WiFi firmware/tools present)")
     args = ap.parse_args()
     img = os.path.abspath(args.image)
     if not os.path.isfile(img):
@@ -213,9 +235,9 @@ def main():
         ck = Checker()
         # Persistence test runs on UEFI; BIOS tested for boot/services/apt without extra reboot.
         if not args.skip_bios:
-            verify_mode(work_img, "bios", ck, version, persistence=False)
+            verify_mode(work_img, "bios", ck, version, persistence=False, expect_wifi=args.wifi)
         if not args.skip_uefi:
-            verify_mode(work_img, "uefi", ck, version, persistence=not args.skip_persistence)
+            verify_mode(work_img, "uefi", ck, version, persistence=not args.skip_persistence, expect_wifi=args.wifi)
         return ck.finish()
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

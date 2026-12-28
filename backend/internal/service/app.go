@@ -27,6 +27,7 @@ type App struct {
 	Net       *NetworkService
 	Images    *ImageService
 	Files     *FileService
+	PCI       *PCIService
 	VMs       *VMService
 	VNCShare  *VNCShareManager
 	Update    *UpdateService
@@ -61,6 +62,7 @@ func NewApp(cfg config.Config, logger *log.Logger) (*App, error) {
 	app.Net = NewNetworkService(cfg, events)
 	app.Images = NewImageService(app)
 	app.Files = NewFileService(cfg.FileRootClean())
+	app.PCI = NewPCIService(cfg)
 	app.VMs = NewVMService(app)
 	app.VNCShare = NewVNCShareManager(app)
 	app.VNCShare.Reconcile()

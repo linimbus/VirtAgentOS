@@ -1,0 +1,16 @@
+# Optional WiFi release supplement: mainstream WiFi firmware (non-free-firmware)
+# and userspace tools. Included only when building with --wifi / --variant wifi.
+firmware-iwlwifi
+firmware-atheros
+firmware-realtek
+firmware-brcm80211
+firmware-mediatek
+firmware-misc-nonfree
+firmware-libertas
+firmware-ti-connectivity
+firmware-zd1211
+atmel-firmware
+wireless-regdb
+wpasupplicant
+iw
+rfkill

@@ -59,6 +59,7 @@ type VM struct {
 	ImageID      string         `json:"imageId,omitempty"`
 	ISOPath      string         `json:"isoPath,omitempty"`
 	ISOFirstBoot bool           `json:"isoFirstBoot,omitempty"`
+	PCIDevices   []string       `json:"pciDevices,omitempty"`
 	Network      string         `json:"network"`
 	MAC          string         `json:"mac"`
 	TapName      string         `json:"tapName"`
@@ -87,14 +88,48 @@ type VMRuntime struct {
 }
 
 type CreateVMRequest struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	VCPUs       int    `json:"vcpus"`
-	MemoryMiB   int    `json:"memoryMiB"`
-	DiskSizeGiB int    `json:"diskSizeGiB"`
-	ImageID     string `json:"imageId"`
-	ISOPath     string `json:"isoPath,omitempty"`
-	Network     string `json:"network"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	VCPUs       int      `json:"vcpus"`
+	MemoryMiB   int      `json:"memoryMiB"`
+	DiskSizeGiB int      `json:"diskSizeGiB"`
+	ImageID     string   `json:"imageId"`
+	ISOPath     string   `json:"isoPath,omitempty"`
+	Network     string   `json:"network"`
+	PCIDevices  []string `json:"pciDevices,omitempty"`
+}
+
+// PCIDevice describes a host PCI/PCIe function that can be passed through to a VM.
+type PCIDevice struct {
+	Address    string `json:"address"` // canonical domain:bus:slot.function (0000:01:00.0)
+	Domain     string `json:"domain"`
+	Bus        string `json:"bus"`
+	Slot       string `json:"slot"`
+	Function   string `json:"function"`
+	ClassCode  string `json:"classCode"`
+	ClassName  string `json:"className"`
+	VendorID   string `json:"vendorId"`
+	VendorName string `json:"vendorName,omitempty"`
+	DeviceID   string `json:"deviceId"`
+	Driver     string `json:"driver,omitempty"`
+	IOMMUGroup int    `json:"iommuGroup,omitempty"`
+	BootVGA    bool   `json:"bootVga,omitempty"`
+}
+
+// PCIInfo is the host PCI passthrough capability/device listing.
+type PCIInfo struct {
+	Devices       []PCIDevice `json:"devices"`
+	IOMMUEnabled  bool        `json:"iommuEnabled"`
+	VFIOAvailable bool        `json:"vfioAvailable"`
+}
+
+// DiskUsage describes filesystem space usage for a managed directory.
+type DiskUsage struct {
+	Path           string  `json:"path"`
+	TotalBytes     uint64  `json:"totalBytes"`
+	UsedBytes      uint64  `json:"usedBytes"`
+	AvailableBytes uint64  `json:"availableBytes"`
+	UsagePercent   float64 `json:"usagePercent"`
 }
 
 // FileEntry describes one file or directory under the managed /data file root.
@@ -109,10 +144,11 @@ type FileEntry struct {
 
 // FileListing is the API response for a managed directory listing.
 type FileListing struct {
-	Root    string      `json:"root"`
-	Path    string      `json:"path"`
-	Parent  string      `json:"parent"`
-	Entries []FileEntry `json:"entries"`
+	Root      string      `json:"root"`
+	Path      string      `json:"path"`
+	Parent    string      `json:"parent"`
+	Entries   []FileEntry `json:"entries"`
+	DiskUsage *DiskUsage  `json:"diskUsage,omitempty"`
 }
 
 // ISOFile describes an ISO image discoverable under the managed file root.
