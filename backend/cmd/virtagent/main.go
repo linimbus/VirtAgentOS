@@ -50,10 +50,27 @@ func usage() {
 
 虚拟机:
   vm list | ls                    列出虚拟机
-  vm create --name N [--vcpus 1] [--memory 512] [--disk 5G] [--image ID] [--iso /data/x.iso] [--network va-br0] [--pci 0000:01:00.0,...] [--desc D]
+  vm create --name N [--vcpus 1] [--memory 512] [--max-memory M] [--disk 5G] [--image ID] [--iso /data/x.iso] [--network va-br0] [--pci 0000:01:00.0,...] [--desc D]
+            [--firmware bios|uefi] [--cpu-mode MODE] [--cpu-model MODEL] [--cpu-sockets N --cpu-cores N --cpu-threads N]
+            [--disk-spec SPEC ...] [--nic SPEC ...] [--boot-order hd,cdrom,network] [--boot-menu] [--autostart]
+            [--vnc-listen IP] [--vnc-port PORT] [--vnc-password PW] [--video-model MODEL] [--video-memory KB] [--video-heads N]
+            [--usb] [--tablet] [--usb-device VENDOR:PRODUCT ...]
+            [--cloud-init] [--cloud-init-user U] [--cloud-init-password PW] [--cloud-init-hostname H] [--cloud-init-ssh-key KEY ...]
+  vm update <名称|ID> [--desc D] [--vcpus N] [--memory M] [--max-memory M] [--firmware bios|uefi] [--cpu-mode MODE] [--cpu-model MODEL]
+            [--cpu-sockets/cores/threads N] [--boot-order ...] [--boot-menu=BOOL] [--autostart=BOOL] [--iso PATH]
+            [--vnc-listen IP] [--vnc-port PORT] [--vnc-password PW] [--clear-vnc-password]
+            [--video-model MODEL] [--video-memory KB] [--video-heads N] [--usb=BOOL] [--tablet=BOOL] [--usb-device V:P ...]
+            [--resize-disk INDEX=10G] [--add-disk-spec SPEC] [--remove-disk INDEX] [--nic SPEC ...]
+            [--cloud-init] [--cloud-init-user U] [--cloud-init-password PW] [--cloud-init-hostname H] [--cloud-init-ssh-key KEY ...] [--clear-cloud-init-password]
+  vm clone <源名称|ID> --name <新名称> [--desc 描述]
+                                  离线克隆虚拟机（运行中先自动停止，克隆完成后自动重新启动源虚拟机）
   vm get <名称|ID>                查看虚拟机详情
   vm start|stop|force-stop|reboot|restart <名称|ID>
   vm eject-iso <名称|ID>          弹出虚拟机挂载的 ISO 镜像
+  vm snapshot list <名称|ID>
+  vm snapshot create <名称|ID> --name NAME [--desc D]
+  vm snapshot revert <名称|ID> --name NAME
+  vm snapshot delete <名称|ID> --name NAME
   vm delete <名称|ID>             删除虚拟机及其磁盘
   vm console <名称|ID>            查看 VNC 控制台地址
   vm screenshot <名称|ID> [-o 文件.png]
@@ -281,7 +298,7 @@ func cmdWhoami(c *agentclient.Client) error {
 
 func cmdVM(c *agentclient.Client, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("缺少 vm 子命令 (list/create/get/start/stop/force-stop/reboot/delete/console/screenshot/log)")
+		return fmt.Errorf("缺少 vm 子命令 (list/create/update/clone/get/start/stop/force-stop/reboot/delete/console/screenshot/log/snapshot)")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -327,6 +344,12 @@ func cmdVM(c *agentclient.Client, args []string) error {
 		return nil
 	case "create":
 		return cmdVMCreate(c, rest)
+	case "update", "edit":
+		return cmdVMUpdate(c, rest)
+	case "clone":
+		return cmdVMClone(c, rest)
+	case "snapshot", "snapshots", "snap":
+		return cmdVMSnapshot(c, rest)
 	case "start", "stop", "force-stop", "reboot", "restart":
 		if len(rest) < 1 {
 			return fmt.Errorf("用法: virtagent vm %s <名称|ID>", sub)
@@ -448,6 +471,49 @@ func printVMDetail(vm model.VM) {
 	fmt.Printf("\n描述:       %s\nvCPU:       %d\n内存:       %d MiB\n磁盘:       %d GiB (%s)\n基础镜像:   %s\nISO 镜像:   %s\nPCI 直通:   %s\n网络:       %s\nMAC/TAP:    %s / %s\nVNC 端口:   %d\n创建时间:   %s\n",
 		vm.Description, vm.VCPUs, vm.MemoryMiB, vm.DiskSizeGiB, vm.DiskPath, orDash(vm.ImageID), orDash(vm.ISOPath), orDash(strings.Join(vm.PCIDevices, ", ")), vm.Network, vm.MAC, vm.TapName, vm.VNCPort,
 		vm.CreatedAt.Format("2006-01-02 15:04:05"))
+	fw := vm.Firmware
+	if fw == "" {
+		fw = "bios"
+	}
+	maxMem := vm.MaxMemoryMiB
+	if maxMem < vm.MemoryMiB {
+		maxMem = vm.MemoryMiB
+	}
+	fmt.Printf("固件/内存:  %s · 当前 %d MiB / 最大 %d MiB\n", fw, vm.MemoryMiB, maxMem)
+	if vm.CPUMode != "" || vm.CPUModel != "" || vm.CPUSockets > 0 {
+		fmt.Printf("CPU 配置:   mode=%s model=%s topology=%dx%dx%d\n", orDash(vm.CPUMode), orDash(vm.CPUModel), vm.CPUSockets, vm.CPUCores, vm.CPUThreads)
+	}
+	if len(vm.BootOrder) > 0 || vm.BootMenu {
+		fmt.Printf("引导:       顺序=%s 启动菜单=%v\n", orDash(strings.Join(vm.BootOrder, ",")), vm.BootMenu)
+	}
+	if len(vm.Disks) > 0 {
+		for i, d := range vm.Disks {
+			fmt.Printf("磁盘 %d:     %s %d GiB %s/%s cache=%s io=%s discard=%s readonly=%v path=%s\n", i, d.TargetDev, d.SizeGiB, d.Format, d.Bus, orDash(d.Cache), orDash(d.IO), orDash(d.Discard), d.Readonly, d.Path)
+		}
+	}
+	if len(vm.NICs) > 0 {
+		for i, n := range vm.NICs {
+			fmt.Printf("网卡 %d:     %s model=%s mac=%s tap=%s\n", i, n.Network, n.Model, n.MAC, n.TapName)
+		}
+	}
+	fmt.Printf("显示/VNC:   显卡=%s 显存=%d KiB 显示器=%d · VNC listen=%s port=%d 密码=%v\n", orDash(vm.VideoModel), vm.VideoMemoryKB, vm.VideoHeads, orDash(vm.VNCListen), vm.VNCStaticPort, vm.VNCPasswordSet)
+	if vm.USBEnabled || vm.InputTablet || len(vm.USBDevices) > 0 {
+		fmt.Printf("USB/输入:   控制器=%v tablet=%v 设备=%s\n", vm.USBEnabled, vm.InputTablet, orDash(fmt.Sprintf("%v", vm.USBDevices)))
+	}
+	if vm.CloudInit != nil {
+		fmt.Printf("cloud-init: 启用=%v 主机名=%s 用户=%s 密码=%v 公钥=%d seed=%s\n", vm.CloudInit.Enabled, orDash(vm.CloudInit.Hostname), orDash(vm.CloudInit.Username), vm.CloudInit.PasswordSet, len(vm.CloudInit.SSHKeys), orDash(vm.CloudInit.SeedPath))
+	}
+	if len(vm.Snapshots) > 0 {
+		names := []string{}
+		for _, sn := range vm.Snapshots {
+			n := sn.Name
+			if sn.Current {
+				n += "*"
+			}
+			names = append(names, n)
+		}
+		fmt.Printf("快照:       %s\n", strings.Join(names, ", "))
+	}
 	if rt != "" {
 		fmt.Println("运行时:    " + rt)
 	}
@@ -493,17 +559,160 @@ func cmdPCI(c *agentclient.Client, args []string) error {
 	return w.Flush()
 }
 
+type multiFlag []string
+
+func (m *multiFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
+
+func parseBoolLoose(v string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on", "y":
+		return true, nil
+	case "0", "false", "no", "off", "n":
+		return false, nil
+	}
+	return false, fmt.Errorf("无效布尔值 %q", v)
+}
+
+// parseDiskSpec parses either a bare size ("10G") or a comma-separated
+// key=value spec (size=10G,bus=scsi,cache=writeback,format=qcow2,io=native,
+// discard=unmap,readonly=true,image=ID).
+func parseDiskSpec(raw string) (model.VMDisk, error) {
+	d := model.VMDisk{}
+	parts := strings.Split(raw, ",")
+	for i, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		var k, v string
+		if strings.Contains(part, "=") {
+			kv := strings.SplitN(part, "=", 2)
+			k, v = strings.ToLower(strings.TrimSpace(kv[0])), strings.TrimSpace(kv[1])
+		} else if i == 0 {
+			k, v = "size", part
+		} else {
+			return d, fmt.Errorf("磁盘参数 %q 无效（应使用 key=value）", part)
+		}
+		switch k {
+		case "size":
+			g, err := util.ParseSizeGiB(v)
+			if err != nil {
+				return d, fmt.Errorf("无效磁盘容量 %q: %w", v, err)
+			}
+			d.SizeGiB = g
+		case "format":
+			d.Format = strings.ToLower(v)
+		case "bus":
+			d.Bus = strings.ToLower(v)
+		case "cache":
+			d.Cache = strings.ToLower(v)
+		case "io":
+			d.IO = strings.ToLower(v)
+		case "discard":
+			d.Discard = strings.ToLower(v)
+		case "readonly", "ro":
+			b, err := parseBoolLoose(v)
+			if err != nil {
+				return d, err
+			}
+			d.Readonly = b
+		case "image":
+			d.ImageID = v
+		default:
+			return d, fmt.Errorf("未知磁盘参数 %q", k)
+		}
+	}
+	if d.SizeGiB <= 0 {
+		return d, fmt.Errorf("磁盘参数必须包含容量（如 10G 或 size=10G）")
+	}
+	return d, nil
+}
+
+// parseNICSpec parses "va-br0" or "network=va-br0,model=e1000,mac=52:54:00:11:22:33".
+func parseNICSpec(raw string) (model.VMNIC, error) {
+	n := model.VMNIC{}
+	parts := strings.Split(raw, ",")
+	for i, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if !strings.Contains(part, "=") {
+			if i == 0 && n.Network == "" {
+				n.Network = part
+				continue
+			}
+			return n, fmt.Errorf("网卡参数 %q 无效（应使用 key=value）", part)
+		}
+		kv := strings.SplitN(part, "=", 2)
+		k, v := strings.ToLower(strings.TrimSpace(kv[0])), strings.TrimSpace(kv[1])
+		switch k {
+		case "network", "bridge", "net":
+			n.Network = v
+		case "model":
+			n.Model = strings.ToLower(v)
+		case "mac":
+			n.MAC = strings.ToLower(v)
+		default:
+			return n, fmt.Errorf("未知网卡参数 %q", k)
+		}
+	}
+	return n, nil
+}
+
+func parseUSBDevice(raw string) (model.USBDevice, error) {
+	parts := strings.Split(strings.TrimSpace(raw), ":")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return model.USBDevice{}, fmt.Errorf("USB 设备 %q 格式无效（示例 046d:c52b）", raw)
+	}
+	return model.USBDevice{VendorID: strings.TrimPrefix(strings.ToLower(parts[0]), "0x"), ProductID: strings.TrimPrefix(strings.ToLower(parts[1]), "0x")}, nil
+}
+
 func cmdVMCreate(c *agentclient.Client, args []string) error {
 	fs := newFlagSet("vm create")
 	name := fs.String("name", "", "虚拟机名称 (必填)")
 	desc := fs.String("desc", "", "描述")
 	vcpus := fs.Int("vcpus", 1, "vCPU 数量")
 	memory := fs.Int("memory", 512, "内存 MiB")
+	maxMemory := fs.Int("max-memory", 0, "最大内存 MiB（0 表示与内存相同）")
 	disk := fs.String("disk", "5G", "磁盘容量，如 5G / 512M")
 	image := fs.String("image", "", "基础镜像 ID 或名称")
 	iso := fs.String("iso", "", "首次启动挂载的 ISO 路径（位于 /data 下）")
 	network := fs.String("network", "", "桥接网络名称")
 	pci := fs.String("pci", "", "PCIe 直通设备地址，逗号分隔（如 0000:01:00.0,0000:02:00.0）")
+	firmware := fs.String("firmware", "bios", "固件类型 bios|uefi")
+	cpuMode := fs.String("cpu-mode", "", "CPU 模式 host-passthrough|host-model|maximum|custom")
+	cpuModel := fs.String("cpu-model", "", "CPU 型号（custom 模式必填）")
+	cpuSockets := fs.Int("cpu-sockets", 0, "CPU 插槽数")
+	cpuCores := fs.Int("cpu-cores", 0, "每插槽核心数")
+	cpuThreads := fs.Int("cpu-threads", 0, "每核心线程数")
+	var diskSpecs multiFlag
+	fs.Var(&diskSpecs, "disk-spec", "磁盘规格（可重复）：10G 或 size=10G,bus=scsi,cache=writeback,format=qcow2,io=native,discard=unmap,image=ID")
+	var nicSpecs multiFlag
+	fs.Var(&nicSpecs, "nic", "网卡规格（可重复）：network=va-br0,model=virtio,mac=...")
+	bootOrder := fs.String("boot-order", "", "引导顺序，逗号分隔：hd,cdrom,network,fd")
+	bootMenu := fs.Bool("boot-menu", false, "启用启动菜单（F12）")
+	autostart := fs.Bool("autostart", false, "宿主机/服务启动时自动开机")
+	vncListen := fs.String("vnc-listen", "", "VNC 监听地址（默认 127.0.0.1）")
+	vncPort := fs.Int("vnc-port", 0, "VNC 固定端口 5900-65535（0 自动分配）")
+	vncPassword := fs.String("vnc-password", "", "VNC 密码（最多 8 字符）")
+	videoModel := fs.String("video-model", "", "显卡型号 virtio|qxl|vga|cirrus|bochs|none")
+	videoMemory := fs.Int("video-memory", 0, "显存 KiB（0 默认）")
+	videoHeads := fs.Int("video-heads", 0, "显示器数量（默认 1）")
+	usb := fs.Bool("usb", false, "启用 USB 控制器 (qemu-xhci)")
+	tablet := fs.Bool("tablet", false, "启用 USB tablet 输入设备")
+	var usbDevices multiFlag
+	fs.Var(&usbDevices, "usb-device", "USB 透传设备 vendor:product（可重复，如 046d:c52b）")
+	cloudInit := fs.Bool("cloud-init", false, "启用 cloud-init NoCloud seed ISO")
+	ciHostname := fs.String("cloud-init-hostname", "", "cloud-init 主机名")
+	ciUser := fs.String("cloud-init-user", "root", "cloud-init 用户名")
+	ciPassword := fs.String("cloud-init-password", "", "cloud-init 用户密码")
+	var ciKeys multiFlag
+	fs.Var(&ciKeys, "cloud-init-ssh-key", "cloud-init SSH 公钥（可重复）")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -521,9 +730,51 @@ func cmdVMCreate(c *agentclient.Client, args []string) error {
 		}
 	}
 	req := model.CreateVMRequest{
-		Name: *name, Description: *desc, VCPUs: *vcpus, MemoryMiB: *memory,
+		Name: *name, Description: *desc, VCPUs: *vcpus, MemoryMiB: *memory, MaxMemoryMiB: *maxMemory,
 		DiskSizeGiB: diskGiB, ImageID: *image, ISOPath: *iso, Network: *network,
-		PCIDevices: pciDevices,
+		PCIDevices: pciDevices, Firmware: *firmware, CPUModel: *cpuModel, CPUMode: *cpuMode,
+		CPUSockets: *cpuSockets, CPUCores: *cpuCores, CPUThreads: *cpuThreads,
+		BootMenu: *bootMenu, AutoStart: *autostart, VNCListen: *vncListen, VNCStaticPort: *vncPort,
+		VNCPassword: *vncPassword, VideoModel: *videoModel, VideoMemoryKB: *videoMemory, VideoHeads: *videoHeads,
+		USBEnabled: *usb, InputTablet: *tablet,
+	}
+	if *bootOrder != "" {
+		for _, p := range strings.Split(*bootOrder, ",") {
+			if s := strings.TrimSpace(p); s != "" {
+				req.BootOrder = append(req.BootOrder, s)
+			}
+		}
+	}
+	for _, raw := range diskSpecs {
+		d, derr := parseDiskSpec(raw)
+		if derr != nil {
+			return derr
+		}
+		req.Disks = append(req.Disks, d)
+	}
+	if len(req.Disks) > 0 {
+		// Legacy --disk/--image defaults should not interfere with explicit specs.
+		req.DiskSizeGiB = 0
+		req.ImageID = ""
+	}
+	for _, raw := range nicSpecs {
+		n, nerr := parseNICSpec(raw)
+		if nerr != nil {
+			return nerr
+		}
+		req.NICs = append(req.NICs, n)
+	}
+	for _, raw := range usbDevices {
+		dev, uerr := parseUSBDevice(raw)
+		if uerr != nil {
+			return uerr
+		}
+		req.USBDevices = append(req.USBDevices, dev)
+	}
+	if *cloudInit || *ciPassword != "" || len(ciKeys) > 0 || *ciHostname != "" {
+		req.CloudInit = &model.CloudInitConfig{
+			Enabled: true, Hostname: *ciHostname, Username: *ciUser, Password: *ciPassword, SSHKeys: append([]string(nil), ciKeys...),
+		}
 	}
 	var accepted struct {
 		TaskID string     `json:"taskId"`
@@ -553,6 +804,412 @@ func cmdVMCreate(c *agentclient.Client, args []string) error {
 	fmt.Printf("虚拟机创建成功: %s (%s)\n", vm.Name, vm.ID)
 	printVMDetail(vm)
 	return nil
+}
+
+func fetchVM(c *agentclient.Client, idOrName string) (*model.VM, error) {
+	var vm model.VM
+	if err := c.DoJSON(http.MethodGet, "/vms/"+url.PathEscape(idOrName), nil, &vm); err != nil {
+		return nil, err
+	}
+	return &vm, nil
+}
+
+func cmdVMUpdate(c *agentclient.Client, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("用法: virtagent vm update <名称|ID> [选项]")
+	}
+	idOrName := args[0]
+	rest := args[1:]
+	fs := newFlagSet("vm update")
+	desc := fs.String("desc", "", "描述")
+	vcpus := fs.Int("vcpus", 0, "vCPU 数量")
+	memory := fs.Int("memory", 0, "当前内存 MiB（运行中通过 balloon 在线调整）")
+	maxMemory := fs.Int("max-memory", 0, "最大内存 MiB")
+	iso := fs.String("iso", "", "ISO 镜像路径（空字符串表示移除）")
+	firmware := fs.String("firmware", "", "固件类型 bios|uefi")
+	cpuMode := fs.String("cpu-mode", "", "CPU 模式 host-passthrough|host-model|maximum|custom")
+	cpuModel := fs.String("cpu-model", "", "CPU 型号")
+	cpuSockets := fs.Int("cpu-sockets", 0, "CPU 插槽数")
+	cpuCores := fs.Int("cpu-cores", 0, "每插槽核心数")
+	cpuThreads := fs.Int("cpu-threads", 0, "每核心线程数")
+	bootOrder := fs.String("boot-order", "", "引导顺序，逗号分隔（空字符串表示恢复默认）")
+	bootMenu := fs.Bool("boot-menu", false, "启用启动菜单")
+	autostart := fs.Bool("autostart", false, "自动开机")
+	vncListen := fs.String("vnc-listen", "", "VNC 监听地址")
+	vncPort := fs.Int("vnc-port", 0, "VNC 固定端口")
+	vncPassword := fs.String("vnc-password", "", "VNC 密码")
+	clearVNCPassword := fs.Bool("clear-vnc-password", false, "清除 VNC 密码")
+	videoModel := fs.String("video-model", "", "显卡型号")
+	videoMemory := fs.Int("video-memory", 0, "显存 KiB")
+	videoHeads := fs.Int("video-heads", 0, "显示器数量")
+	usb := fs.Bool("usb", false, "启用 USB 控制器")
+	tablet := fs.Bool("tablet", false, "启用 USB tablet")
+	var usbDevices multiFlag
+	fs.Var(&usbDevices, "usb-device", "USB 透传设备 vendor:product（可重复）")
+	var resizeDisks multiFlag
+	fs.Var(&resizeDisks, "resize-disk", "磁盘扩容 INDEX=SIZE（如 0=10G）")
+	var addDisks multiFlag
+	fs.Var(&addDisks, "add-disk-spec", "新增磁盘规格（可重复）")
+	var removeDisks multiFlag
+	fs.Var(&removeDisks, "remove-disk", "移除磁盘 INDEX（可重复）")
+	var nicSpecs multiFlag
+	fs.Var(&nicSpecs, "nic", "替换网卡列表（可重复）")
+	cloudInit := fs.Bool("cloud-init", false, "启用 cloud-init")
+	clearCloudInit := fs.Bool("cloud-init-disable", false, "禁用 cloud-init")
+	ciHostname := fs.String("cloud-init-hostname", "", "cloud-init 主机名")
+	ciUser := fs.String("cloud-init-user", "", "cloud-init 用户名")
+	ciPassword := fs.String("cloud-init-password", "", "cloud-init 密码")
+	clearCIPassword := fs.Bool("clear-cloud-init-password", false, "清除 cloud-init 密码")
+	var ciKeys multiFlag
+	fs.Var(&ciKeys, "cloud-init-ssh-key", "cloud-init SSH 公钥（可重复）")
+	if err := parseFlags(fs, rest); err != nil {
+		return err
+	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	req := model.UpdateVMRequest{}
+	if visited["desc"] {
+		req.Description = desc
+	}
+	if visited["vcpus"] {
+		req.VCPUs = vcpus
+	}
+	if visited["memory"] {
+		req.MemoryMiB = memory
+	}
+	if visited["max-memory"] {
+		req.MaxMemoryMiB = maxMemory
+	}
+	if visited["iso"] {
+		req.ISOPath = iso
+	}
+	if visited["firmware"] {
+		req.Firmware = firmware
+	}
+	if visited["cpu-mode"] {
+		req.CPUMode = cpuMode
+	}
+	if visited["cpu-model"] {
+		req.CPUModel = cpuModel
+	}
+	if visited["cpu-sockets"] {
+		req.CPUSockets = cpuSockets
+	}
+	if visited["cpu-cores"] {
+		req.CPUCores = cpuCores
+	}
+	if visited["cpu-threads"] {
+		req.CPUThreads = cpuThreads
+	}
+	if visited["boot-order"] {
+		order := []string{}
+		for _, p := range strings.Split(*bootOrder, ",") {
+			if s := strings.TrimSpace(p); s != "" {
+				order = append(order, s)
+			}
+		}
+		req.BootOrder = &order
+	}
+	if visited["boot-menu"] {
+		req.BootMenu = bootMenu
+	}
+	if visited["autostart"] {
+		req.AutoStart = autostart
+	}
+	if visited["vnc-listen"] {
+		req.VNCListen = vncListen
+	}
+	if visited["vnc-port"] {
+		req.VNCStaticPort = vncPort
+	}
+	if visited["vnc-password"] {
+		req.VNCPassword = vncPassword
+	}
+	if visited["clear-vnc-password"] {
+		req.ClearVNCPassword = *clearVNCPassword
+	}
+	if visited["video-model"] {
+		req.VideoModel = videoModel
+	}
+	if visited["video-memory"] {
+		req.VideoMemoryKB = videoMemory
+	}
+	if visited["video-heads"] {
+		req.VideoHeads = videoHeads
+	}
+	if visited["usb"] {
+		req.USBEnabled = usb
+	}
+	if visited["tablet"] {
+		req.InputTablet = tablet
+	}
+	if visited["usb-device"] {
+		devs := []model.USBDevice{}
+		for _, raw := range usbDevices {
+			dev, err := parseUSBDevice(raw)
+			if err != nil {
+				return err
+			}
+			devs = append(devs, dev)
+		}
+		req.USBDevices = &devs
+	}
+	if visited["cloud-init"] || visited["cloud-init-disable"] || visited["cloud-init-hostname"] ||
+		visited["cloud-init-user"] || visited["cloud-init-password"] || visited["cloud-init-ssh-key"] {
+		cur, err := fetchVM(c, idOrName)
+		if err != nil {
+			return err
+		}
+		ci := model.CloudInitConfig{Enabled: *cloudInit && !*clearCloudInit}
+		if cur.CloudInit != nil {
+			ci.Enabled = cur.CloudInit.Enabled
+			ci.Hostname = cur.CloudInit.Hostname
+			ci.Username = cur.CloudInit.Username
+			ci.SSHKeys = append([]string(nil), cur.CloudInit.SSHKeys...)
+		}
+		if visited["cloud-init"] {
+			ci.Enabled = *cloudInit
+		}
+		if visited["cloud-init-disable"] && *clearCloudInit {
+			ci.Enabled = false
+		}
+		if visited["cloud-init-hostname"] {
+			ci.Hostname = *ciHostname
+		}
+		if visited["cloud-init-user"] {
+			ci.Username = *ciUser
+		}
+		if visited["cloud-init-password"] {
+			ci.Password = *ciPassword
+		}
+		if visited["cloud-init-ssh-key"] {
+			ci.SSHKeys = append([]string(nil), ciKeys...)
+		}
+		req.CloudInit = &ci
+	}
+	if visited["clear-cloud-init-password"] {
+		req.ClearCloudInitPassword = *clearCIPassword
+	}
+	if visited["resize-disk"] || visited["add-disk-spec"] || visited["remove-disk"] {
+		cur, err := fetchVM(c, idOrName)
+		if err != nil {
+			return err
+		}
+		disks := append([]model.VMDisk(nil), cur.Disks...)
+		if len(disks) == 0 && cur.DiskPath != "" {
+			disks = []model.VMDisk{{Path: cur.DiskPath, SizeGiB: cur.DiskSizeGiB, Format: "qcow2", Bus: "virtio", Discard: "ignore", ImageID: cur.ImageID}}
+		}
+		for _, raw := range resizeDisks {
+			parts := strings.SplitN(raw, "=", 2)
+			if len(parts) != 2 {
+				return fmt.Errorf("无效扩容参数 %q（示例 0=10G）", raw)
+			}
+			idx, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+			if err != nil || idx < 0 || idx >= len(disks) {
+				return fmt.Errorf("磁盘索引无效: %s", parts[0])
+			}
+			g, err := util.ParseSizeGiB(parts[1])
+			if err != nil {
+				return err
+			}
+			disks[idx].SizeGiB = g
+		}
+		for _, raw := range addDisks {
+			d, err := parseDiskSpec(raw)
+			if err != nil {
+				return err
+			}
+			disks = append(disks, d)
+		}
+		removeIdx := map[int]bool{}
+		for _, raw := range removeDisks {
+			idx, err := strconv.Atoi(strings.TrimSpace(raw))
+			if err != nil || idx < 0 || idx >= len(disks) {
+				return fmt.Errorf("磁盘索引无效: %s", raw)
+			}
+			removeIdx[idx] = true
+		}
+		if len(removeIdx) > 0 {
+			kept := []model.VMDisk{}
+			for i, d := range disks {
+				if !removeIdx[i] {
+					kept = append(kept, d)
+				}
+			}
+			disks = kept
+		}
+		req.Disks = &disks
+	}
+	if visited["nic"] {
+		nics := []model.VMNIC{}
+		for _, raw := range nicSpecs {
+			n, err := parseNICSpec(raw)
+			if err != nil {
+				return err
+			}
+			nics = append(nics, n)
+		}
+		req.NICs = &nics
+	}
+	var vm model.VM
+	if err := c.DoJSON(http.MethodPut, "/vms/"+url.PathEscape(idOrName), req, &vm); err != nil {
+		return err
+	}
+	if g.jsonOut {
+		printJSON(vm)
+		return nil
+	}
+	fmt.Printf("虚拟机配置已更新: %s (%s)\n", vm.Name, vm.ID)
+	printVMDetail(vm)
+	return nil
+}
+
+func cmdVMClone(c *agentclient.Client, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("用法: virtagent vm clone <源名称|ID> --name <新名称> [--desc 描述]")
+	}
+	source := args[0]
+	fs := newFlagSet("vm clone")
+	name := fs.String("name", "", "克隆后的新虚拟机名称 (必填)")
+	desc := fs.String("desc", "", "克隆虚拟机描述（留空沿用源虚拟机描述）")
+	if err := parseFlags(fs, args[1:]); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*name) == "" {
+		return fmt.Errorf("必须通过 --name 指定新虚拟机名称")
+	}
+	var accepted struct {
+		TaskID string     `json:"taskId"`
+		Task   model.Task `json:"task"`
+	}
+	if err := c.DoJSON(http.MethodPost, "/vms/"+url.PathEscape(source)+"/clone",
+		model.CloneVMRequest{Name: *name, Description: *desc}, &accepted); err != nil {
+		return err
+	}
+	task, err := waitTask(c, accepted.TaskID)
+	if err != nil {
+		return err
+	}
+	var vm model.VM
+	if len(task.Result) > 0 {
+		if err := json.Unmarshal(task.Result, &vm); err != nil {
+			return err
+		}
+	}
+	if g.jsonOut {
+		if vm.ID != "" {
+			printJSON(vm)
+		} else {
+			printJSON(task)
+		}
+		return nil
+	}
+	fmt.Printf("虚拟机克隆成功: %s (%s)，源虚拟机 %s 已恢复运行状态\n", vm.Name, vm.ID, source)
+	printVMDetail(vm)
+	return nil
+}
+
+func cmdVMSnapshot(c *agentclient.Client, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("用法: virtagent vm snapshot list|create|revert|delete <名称|ID> ...")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "list", "ls":
+		if len(rest) < 1 {
+			return fmt.Errorf("用法: virtagent vm snapshot list <名称|ID>")
+		}
+		var resp struct {
+			Snapshots []model.VMSnapshot `json:"snapshots"`
+		}
+		if err := c.DoJSON(http.MethodGet, "/vms/"+url.PathEscape(rest[0])+"/snapshots", nil, &resp); err != nil {
+			return err
+		}
+		if g.jsonOut {
+			printJSON(resp)
+			return nil
+		}
+		if len(resp.Snapshots) == 0 {
+			fmt.Println("暂无快照")
+			return nil
+		}
+		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "NAME\tCURRENT\tCREATED\tDESCRIPTION")
+		for _, sn := range resp.Snapshots {
+			fmt.Fprintf(w, "%s\t%v\t%s\t%s\n", sn.Name, sn.Current, sn.CreatedAt.Format("2006-01-02 15:04:05"), orDash(sn.Description))
+		}
+		return w.Flush()
+	case "create":
+		if len(rest) < 1 {
+			return fmt.Errorf("用法: virtagent vm snapshot create <名称|ID> --name NAME [--desc D]")
+		}
+		fs := newFlagSet("vm snapshot create")
+		name := fs.String("name", "", "快照名称 (必填)")
+		desc := fs.String("desc", "", "快照描述")
+		if err := parseFlags(fs, rest[1:]); err != nil {
+			return err
+		}
+		if *name == "" {
+			return fmt.Errorf("必须通过 --name 指定快照名称")
+		}
+		var sn model.VMSnapshot
+		if err := c.DoJSON(http.MethodPost, "/vms/"+url.PathEscape(rest[0])+"/snapshots", model.CreateSnapshotRequest{Name: *name, Description: *desc}, &sn); err != nil {
+			return err
+		}
+		if g.jsonOut {
+			printJSON(sn)
+		} else {
+			fmt.Printf("快照已创建: %s (%s)\n", sn.Name, sn.Description)
+		}
+		return nil
+	case "revert", "restore":
+		if len(rest) < 1 {
+			return fmt.Errorf("用法: virtagent vm snapshot revert <名称|ID> --name NAME")
+		}
+		fs := newFlagSet("vm snapshot revert")
+		name := fs.String("name", "", "快照名称 (必填)")
+		if err := parseFlags(fs, rest[1:]); err != nil {
+			return err
+		}
+		if *name == "" {
+			return fmt.Errorf("必须通过 --name 指定快照名称")
+		}
+		var vm model.VM
+		if err := c.DoJSON(http.MethodPost, "/vms/"+url.PathEscape(rest[0])+"/snapshots/"+url.PathEscape(*name)+"/revert", nil, &vm); err != nil {
+			return err
+		}
+		if g.jsonOut {
+			printJSON(vm)
+		} else {
+			fmt.Printf("虚拟机 %s 已恢复到快照 %s\n", vm.Name, *name)
+		}
+		return nil
+	case "delete", "rm":
+		if len(rest) < 1 {
+			return fmt.Errorf("用法: virtagent vm snapshot delete <名称|ID> --name NAME")
+		}
+		fs := newFlagSet("vm snapshot delete")
+		name := fs.String("name", "", "快照名称 (必填)")
+		if err := parseFlags(fs, rest[1:]); err != nil {
+			return err
+		}
+		if *name == "" {
+			return fmt.Errorf("必须通过 --name 指定快照名称")
+		}
+		var vm model.VM
+		if err := c.DoJSON(http.MethodDelete, "/vms/"+url.PathEscape(rest[0])+"/snapshots/"+url.PathEscape(*name), nil, &vm); err != nil {
+			return err
+		}
+		if g.jsonOut {
+			printJSON(vm)
+		} else {
+			fmt.Printf("已删除虚拟机 %s 的快照 %s\n", vm.Name, *name)
+		}
+		return nil
+	default:
+		return fmt.Errorf("未知 snapshot 子命令 %q", sub)
+	}
 }
 
 func cmdVMScreenshot(c *agentclient.Client, args []string) error {

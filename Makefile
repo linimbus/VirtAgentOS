@@ -81,5 +81,7 @@ clean-dev:
 	-systemctl stop virtagentd 2>/dev/null || true
 	-rm -rf /var/lib/virtagentos/vms/* /var/lib/virtagentos/disks/* /var/lib/virtagentos/images/* \
 		/var/lib/virtagentos/tasks/* /var/lib/virtagentos/serial/* /var/lib/virtagentos/tap-bridge/* \
-		/var/lib/virtagentos/tmp/* /var/lib/virtagentos/secrets/* /var/lib/virtagentos/vnc-tls/*
+		/var/lib/virtagentos/tmp/* /var/lib/virtagentos/secrets/* /var/lib/virtagentos/vnc-tls/* \
+		/var/lib/virtagentos/monitor.db /var/lib/virtagentos/monitor.db-wal /var/lib/virtagentos/monitor.db-shm \
+		/var/lib/virtagentos/schedules.json /var/lib/virtagentos/schedule-runs/*
 	@echo "runtime data cleaned; auth/config kept"

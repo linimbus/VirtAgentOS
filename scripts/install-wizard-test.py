@@ -20,7 +20,13 @@ import sys
 import threading
 import time
 
-ANSI_RE = re.compile(rb"\x1b\[[0-9;?]*[ -/]*[@-~]")
+ANSI_RE = re.compile(
+    rb"\x1b\[[0-9;?]*[ -/]*[@-~]"
+    rb"|\x1b\][^\x07]*(?:\x07|\x1b\\)"
+    rb"|\x1b[()][0-9A-Za-z]"
+    rb"|\x1b[@-Z\\-_]"
+    rb"|[\x0e\x0f]"
+)
 FIXTURE_SSH_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJLz9CYpI5MiRmlkh9pExaksiDBaLV7XV9+jBIWj5wsL virtagent-wizard-test@example"
 
 
@@ -56,6 +62,7 @@ class Serial:
         args += ["-drive", f"file={disk},format=raw,if=virtio"]
         if not iso:
             args += ["-boot", "c"]
+        self.log_path = log_path
         self.log = open(log_path, "wb")
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
         self.buf = b""
@@ -89,11 +96,53 @@ class Serial:
         tail = self.buf[-2500:].decode("utf-8", "replace")
         raise TimeoutError(f"timeout waiting for {label or pattern!r}; tail:\n{tail}")
 
+    def drain(self, quiet=0.3, max_time=2.5, keep=False):
+        """Drain pending output until the stream is quiet; return ANSI-stripped text."""
+        end = time.time() + max_time
+        last = time.time()
+        while time.time() < end:
+            if self._pump(0.05):
+                last = time.time()
+            elif time.time() - last >= quiet:
+                break
+            if self.p.poll() is not None:
+                while self._pump(0.02):
+                    pass
+                break
+        out = self.buf.decode("utf-8", "replace").replace("\r", "")
+        if not keep:
+            self.buf = b""
+        return out
+
     def send(self, data):
         if isinstance(data, str):
             data = data.encode()
         self.p.stdin.write(data)
         self.p.stdin.flush()
+
+    def tap(self, data):
+        """Discard stale screen output, send keys, and wait briefly."""
+        self.drain(quiet=0.25, max_time=2.5)
+        self.buf = b""
+        self.send(data)
+        self._pump(0.08)
+
+    def expect_screen(self, pattern, timeout=20, label="", settle=0.5):
+        """Wait for pattern then capture the remainder of the freshly drawn TUI screen."""
+        head = self.expect(pattern, timeout, label)
+        rest = self.drain(quiet=settle, max_time=2.5)
+        return head + rest
+
+    def raw_has(self, needle):
+        try:
+            self.log.flush()
+        except Exception:
+            pass
+        try:
+            with open(self.log_path, "rb") as f:
+                return needle in f.read()
+        except OSError:
+            return False
 
     def login(self, timeout=360, password="virtagent"):
         self.expect(r"login:", timeout, "login prompt")
@@ -194,99 +243,143 @@ def main():
             ck.check("vda1" in pre and "vda2" in pre,
                      "wizard: pre-created partitions for manual disk reuse", pre)
 
+        cmdline = q.run_collect("cat /proc/cmdline", 20)
+        ck.check("video=1024x768" in cmdline, "wizard: live ISO boots with 1024x768 console resolution", cmdline)
+        fb_size = q.run_collect("cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || true", 20).strip()
+        ck.check(fb_size == "1024,768", "wizard: live ISO framebuffer resolution is 1024x768", fb_size)
+
+        ENTER = "\r"
+        DOWN = "\x1b[B"
+        UP = "\x1b[A"
         q.send("virtagent-install\n")
-        disk_list = q.expect(r"Select target disk", 60, "disk selection prompt")
-        ck.check("/dev/vda" in disk_list, "wizard: disk list shows target disk /dev/vda", disk_list[-500:])
-        q.send("1\n")
-        q.expect(r"Boot mode", 20, "boot mode prompt")
-        q.send("bios\n")
-        q.expect(r"Partition table", 20, "layout prompt")
-        q.send("mbr\n")
-        q.expect(r"Select partitioning method", 20, "partition mode prompt")
+        disk_list = q.expect_screen(r"Select target disk", 60, "disk selection menu")
+        ck.check("/dev/vda" in disk_list, "wizard: TUI disk menu shows target disk /dev/vda", disk_list[-800:])
+        ck.check("VirtAgentOS Installer - Debian 13 (Trixie)" in disk_list,
+                 "wizard: Debian-installer style TUI backtitle rendered", disk_list[-800:])
+        ck.check(q.raw_has(b"\x1b[44m"),
+                 "wizard: Debian-installer style blue TUI colors rendered")
+        q.tap(ENTER)  # select /dev/vda
+        boot_menu = q.expect_screen(r"Boot mode", 20, "boot mode menu")
+        ck.check("BIOS" in boot_menu and "UEFI" in boot_menu,
+                 "wizard: TUI boot mode menu lists BIOS and UEFI", boot_menu[-800:])
+        q.tap(ENTER)  # bios
+        q.expect_screen(r"Partition table", 20, "layout menu")
+        q.tap(ENTER)  # mbr
+        q.expect_screen(r"Partitioning method", 20, "partition mode menu")
         if args.manual:
-            q.send("2\n")
-            q.expect(r"Select an option", 20, "manual disk tool menu")
-            q.send("5\n")
-            q.expect(r"Select an option", 20, "manual disk tool menu after list")
-            q.send("6\n")
-            q.expect(r"Root partition device", 20, "existing root partition prompt")
-            q.send("1\n")
-            q.expect(r"Data partition device", 20, "existing data partition prompt")
-            q.send("2\n")
-            q.expect(r"SWAP partition device", 20, "existing swap partition prompt")
-            q.send("\n")
-            q.expect(r"Root partition filesystem", 20, "root fs prompt")
-            q.send("ext4\n")
-            q.expect(r"Data partition filesystem", 20, "data fs prompt")
-            q.send("xfs\n")
+            q.tap(DOWN)
+            q.tap(ENTER)  # manual
+            manual_menu = q.expect_screen(r"Manual partitioning", 20, "manual disk tool menu")
+            ck.check(all(x in manual_menu for x in ["parted", "fdisk", "gdisk", "sfdisk", "lsblk"]),
+                     "wizard: TUI manual partitioning menu lists disk tools", manual_menu[-800:])
+            q.tap(UP)  # default continue -> lsblk
+            q.tap(ENTER)
+            blk = q.expect_screen(r"Block devices", 20, "block device list")
+            ck.check("vda1" in blk and "vda2" in blk,
+                     "wizard: TUI lsblk dialog lists existing partitions", blk[-800:])
+            q.tap(ENTER)
+            q.expect_screen(r"Manual partitioning", 20, "manual disk tool menu after list")
+            q.tap(ENTER)  # continue (default)
+            root_menu = q.expect_screen(r"Select the root", 20, "existing root partition menu")
+            ck.check("/dev/vda1" in root_menu, "wizard: TUI root partition menu lists /dev/vda1", root_menu[-800:])
+            q.tap(ENTER)  # default first partition vda1
+            data_menu = q.expect_screen(r"Select the /data", 20, "existing data partition menu")
+            ck.check("/dev/vda2" in data_menu, "wizard: TUI data partition menu lists /dev/vda2", data_menu[-800:])
+            q.tap(UP)  # default none -> first partition vda2
+            q.tap(ENTER)
+            q.expect_screen(r"Select an optional swap", 20, "existing swap partition menu")
+            q.tap(ENTER)  # none (default)
+            q.expect_screen(r"Root partition filesystem", 20, "root fs menu")
+            q.tap(ENTER)  # ext4 (default)
+            data_fs_menu = q.expect_screen(r"Data partition filesystem", 20, "data fs menu")
+            ck.check("xfs" in data_fs_menu and "vfat" in data_fs_menu,
+                     "wizard: TUI data filesystem menu lists xfs/vfat", data_fs_menu[-800:])
+            q.tap(DOWN)
+            q.tap(ENTER)  # xfs
         else:
-            q.send("1\n")
-            q.expect(r"Create a separate /data", 20, "data partition prompt")
-            q.send("y\n")
-            q.expect(r"Data partition size", 20, "data size prompt")
-            q.send("rest\n")
-            q.expect(r"Data partition filesystem", 20, "data fs prompt")
-            q.send("xfs\n")
-            q.expect(r"Root partition size", 20, "root size prompt")
-            q.send("4\n")
-            q.expect(r"Please include a unit", 20, "size unit validation")
-            q.send("3G\n")
-            q.expect(r"SWAP partition size", 20, "swap prompt")
-            q.send("\n")
-            q.expect(r"Root partition filesystem", 20, "root fs prompt")
-            q.send("ext4\n")
-        primary_prompt = q.expect(r"Select the primary NIC", 30, "primary NIC prompt")
-        ck.check(nic_static in primary_prompt, "wizard: NIC selection lists interfaces", primary_prompt)
-        # Choose the second NIC as primary, configured static.
-        q.send("2\n")
-        q.expect(r"Configuring primary NIC", 20, "primary NIC config prompt")
-        q.expect(r"Mode \[1\]", 20, "primary mode prompt")
-        q.send("2\n")
-        q.expect(r"Static IP/CIDR", 20, "static IP prompt")
-        q.send("10.20.30.40/24\n")
-        q.expect(r"Gateway", 20, "gateway prompt")
-        q.send("10.20.30.1\n")
-        q.expect(r"DNS", 20, "dns prompt")
-        q.send("223.5.5.5;1.1.1.1\n")
-        q.expect(r"Configuring NIC", 20, "secondary NIC prompt")
-        q.expect(r"Mode \[1\]", 20, "secondary mode prompt")
-        q.send("1\n")
-        conn_out = q.expect(r"Network connectivity check: ping github.com (?:succeeded|failed)", 60, "github connectivity check")
+            q.tap(ENTER)  # auto (default)
+            q.expect_screen(r"Create a separate /data", 20, "data partition yes/no")
+            q.tap(ENTER)  # yes (default)
+            q.expect_screen(r"Data partition size", 20, "data size prompt")
+            q.tap(ENTER)  # rest (default)
+            data_fs_menu = q.expect_screen(r"Data partition filesystem", 20, "data fs menu")
+            ck.check(all(x in data_fs_menu for x in ["ext4", "xfs", "btrfs", "vfat"]),
+                     "wizard: TUI data filesystem menu lists ext4/xfs/btrfs/vfat", data_fs_menu[-800:])
+            q.tap(DOWN)
+            q.tap(ENTER)  # xfs
+            q.expect_screen(r"Root partition size", 20, "root size prompt")
+            q.tap("4\r")
+            bad = q.expect_screen(r"Please include a unit", 20, "size unit validation")
+            ck.check("Invalid partition size" in bad, "wizard: TUI validates partition size unit", bad)
+            q.tap(ENTER)  # dismiss validation message
+            q.expect_screen(r"Root partition size", 20, "root size prompt after validation")
+            q.tap("3G\r")
+            q.expect_screen(r"SWAP partition size", 20, "swap prompt")
+            q.tap(ENTER)  # empty (none)
+            root_fs_menu = q.expect_screen(r"Root partition filesystem", 20, "root fs menu")
+            ck.check(all(x in root_fs_menu for x in ["ext4", "xfs", "btrfs"]),
+                     "wizard: TUI root filesystem menu lists ext4/xfs/btrfs", root_fs_menu[-800:])
+            q.tap(ENTER)  # ext4 (default)
+        primary_prompt = q.expect_screen(r"Select the primary NIC", 30, "primary NIC menu")
+        ck.check(nic_static in primary_prompt, "wizard: TUI NIC menu lists interfaces", primary_prompt[-800:])
+        q.tap(DOWN)  # choose the second NIC as primary
+        q.tap(ENTER)
+        primary_cfg = q.expect_screen(r"Configuring primary NIC", 20, "primary NIC config menu")
+        ck.check("Static IP" in primary_cfg, "wizard: TUI network menu offers static IP", primary_cfg[-800:])
+        q.tap(DOWN)
+        q.tap(ENTER)  # static
+        q.expect_screen(r"Static IP/CIDR", 20, "static IP prompt")
+        q.tap("10.20.30.40/24\r")
+        q.expect_screen(r"Gateway for", 20, "gateway prompt")
+        q.tap("10.20.30.1\r")
+        q.expect_screen(r"DNS for", 20, "dns prompt")
+        q.tap("223.5.5.5;1.1.1.1\r")
+        q.expect_screen(r"Configuring NIC", 20, "secondary NIC config menu")
+        q.tap(ENTER)  # DHCP (default)
+        conn_out = q.expect_screen(r"Network connectivity check: ping github.com (?:succeeded|failed)",
+                                   60, "github connectivity check")
         ck.check("succeeded" in conn_out, "wizard: network connectivity check pings github.com successfully", conn_out)
-        if "failed" in conn_out:
+        if "succeeded" not in conn_out:
             return ck.finish()
-        pubkey_menu = q.expect(r"Select public key source", 20, "public key source prompt")
+        q.tap(ENTER)  # dismiss connectivity result
+        pubkey_menu = q.expect_screen(r"Select public key source", 20, "public key source menu")
         ck.check(all(x in pubkey_menu for x in ["GitHub", "GitLab", "Gitee", "Codeberg", "Custom public key URL"]),
-                 "wizard: public key menu lists GitHub/GitLab/Gitee/Codeberg/custom URL", pubkey_menu)
-        q.send("5\n")
-        q.expect(r"Public key URL", 20, "custom public key URL prompt")
-        q.send(fixture_url + "\n")
-        fetch_out = q.expect(r"Root SSH public key lookup:", 45, "public key fetch result")
+                 "wizard: TUI public key menu lists GitHub/GitLab/Gitee/Codeberg/custom URL", pubkey_menu[-1000:])
+        q.tap(UP)  # default done -> custom URL
+        q.tap(ENTER)
+        q.expect_screen(r"Public key URL", 20, "custom public key URL prompt")
+        q.tap(fixture_url + "\r")
+        fetch_out = q.expect_screen(r"Added 1 SSH public key", 45, "public key fetch result")
         ck.check("Added 1 SSH public key(s)" in fetch_out and "ignored 1 invalid line(s)" in fetch_out,
-                 "wizard: fetched public key URL and ignored invalid key line", fetch_out)
-        q.expect(r"Select public key source", 20, "public key menu after fetch")
-        q.send("6\n")
-        q.expect(r"Enter root user password", 20, "root password prompt")
-        q.send(args.root_password + "\n")
-        q.expect(r"Confirm root user password", 20, "root password confirm prompt")
-        q.send(args.root_password + "\n")
-        summary = q.expect(r"Type yes to continue", 60, "confirmation prompt")
+                 "wizard: TUI fetched public key URL and ignored invalid key line", fetch_out)
+        q.tap(ENTER)  # dismiss fetch result
+        q.expect_screen(r"Select public key source", 20, "public key source menu after fetch")
+        q.tap(ENTER)  # done (default)
+        q.expect_screen(r"Enter root user password", 20, "root password prompt")
+        q.tap(args.root_password + "\r")
+        q.expect_screen(r"Confirm root user password", 20, "root password confirm prompt")
+        q.tap(args.root_password + "\r")
+        summary = q.expect_screen(r"Installation summary", 60, "confirmation summary", settle=0.5)
         if args.manual:
             ck.check("existing partitions" in summary and "/dev/vda1 (ext4)" in summary,
-                     "wizard: summary shows reused root partition/filesystem", summary)
+                     "wizard: TUI summary shows reused root partition/filesystem", summary)
             ck.check("/dev/vda2 (xfs)" in summary and "Data partition" in summary,
-                     "wizard: summary shows reused /data xfs partition", summary)
+                     "wizard: TUI summary shows reused /data xfs partition", summary)
         else:
-            ck.check("3072 MiB, ext4" in summary, "wizard: summary shows custom root size/filesystem", summary)
-            ck.check("xfs" in summary and "/data" in summary, "wizard: summary shows separate /data xfs partition", summary)
-        ck.check(f"Primary NIC: {nic_static}" in summary, "wizard: summary shows chosen primary NIC", summary)
-        ck.check("root password: set" in summary, "wizard: summary confirms root password", summary)
-        ck.check("root SSH public keys: 1 key(s)" in summary and "wizard-test.keys" in summary,
-                 "wizard: summary shows fetched root SSH public key source/count", summary)
-        q.send("yes\n")
-        install_out = q.expect(r"Installation complete\.", 900, "install completion")
-        ck.check("Installation complete." in install_out, "wizard: interactive installation completed")
-        auto_out = q.expect(r"Rebooting into the installed system", 30, "auto reboot message")
+            ck.check("3072 MiB, ext4" in summary, "wizard: TUI summary shows custom root size/filesystem", summary)
+            ck.check("xfs" in summary and "/data" in summary,
+                     "wizard: TUI summary shows separate /data xfs partition", summary)
+        ck.check(f"Primary NIC: {nic_static}" in summary, "wizard: TUI summary shows chosen primary NIC", summary)
+        ck.check("root password: set" in summary, "wizard: TUI summary confirms root password", summary)
+        ck.check("1 key(s)" in summary and "wizard-test.keys" in summary,
+                 "wizard: TUI summary shows fetched root SSH public key source/count", summary)
+        q.tap(ENTER)  # Install (default)
+        install_out = q.expect_screen(r"Installation complete\.", 900, "install completion", settle=0.5)
+        ck.check("Installation complete." in install_out, "wizard: interactive TUI installation completed")
+        ck.check("Installing VirtAgentOS" in install_out,
+                 "wizard: TUI installation progress gauge rendered", install_out[:1200])
+        q.tap(ENTER)  # dismiss completion message
+        auto_out = q.expect_screen(r"Rebooting into the installed system", 30, "auto reboot message")
         deadline = time.time() + 30
         while time.time() < deadline and q.p.poll() is None:
             q._pump(0.5)

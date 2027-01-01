@@ -19,6 +19,7 @@ unzip
 curl
 xz-utils
 util-linux
+whiptail
 e2fsprogs
 kmod
 linux-image-amd64
@@ -31,6 +32,8 @@ libvirt-daemon-system
 libvirt-clients
 qemu-system-x86
 qemu-utils
+ovmf
+genisoimage
 dnsmasq-base
 ebtables
 iptables

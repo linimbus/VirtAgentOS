@@ -154,6 +154,17 @@ def test_mode(iso, mode, ck, expect_version, expect_wifi):
         health = q.run("curl -s http://127.0.0.1:8080/api/v1/health")
         ck.check('"product":"VirtAgentOS"' in health and '"status":"ok"' in health and '"libvirtVersion"' in health,
                  "%s: virtagentd health API reports ok + libvirt" % label, health)
+        mon = q.run(
+            "curl -s -c /tmp/va-mon.cookie -X POST http://127.0.0.1:8080/api/v1/auth/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"virtagent123\"}' >/dev/null; "
+            "curl -s -b /tmp/va-mon.cookie http://127.0.0.1:8080/api/v1/monitor/snapshot > /tmp/va-mon.json; "
+            "jq -e '.cpu.logicalCores >= 1 and .cpu.frequencyMhz > 0 and .memory.totalBytes > 0 and (.disk.filesystems|length) >= 1 and (.settings.sqliteVersion|startswith(\"3.\")) and (.config.system.monitorIntervalSeconds >= 1)' /tmp/va-mon.json >/dev/null && echo MONITOR_OK; "
+            "test -f /var/lib/virtagentos/monitor.db && echo DB_OK; "
+            "curl -s -b /tmp/va-mon.cookie -X POST http://127.0.0.1:8080/api/v1/monitor/sample >/dev/null; "
+            "curl -s -b /tmp/va-mon.cookie 'http://127.0.0.1:8080/api/v1/monitor/history?window=15m' | jq -e '(.points|length) >= 1' >/dev/null && echo HIST_OK; "
+            "rm -f /tmp/va-mon.cookie /tmp/va-mon.json",
+            60)
+        ck.check("MONITOR_OK" in mon and "DB_OK" in mon and "HIST_OK" in mon,
+                 "%s: system monitor API + SQLite history work in live system" % label, mon)
         pkg = q.run("dpkg-query -W -f='${Version}' virtagentos")
         ck.check(pkg.strip() == expect_version, "%s: virtagentos .deb installed (%s)" % (label, expect_version), pkg)
         upd = q.run("apt-get update 2>&1 | tail -4", 120)
@@ -172,6 +183,9 @@ def test_mode(iso, mode, ck, expect_version, expect_wifi):
         tools = q.run("test -d /data && echo DATA_OK; test -x /usr/sbin/virtagent-install && virtagent-install --help | grep -q 'root-fs' && virtagent-install --help | grep -q -- '--ssh-key-source' && echo INSTALLER_OK; for t in sfdisk parted sgdisk gdisk fdisk mkfs.ext4 mkfs.xfs mkfs.btrfs mkfs.vfat lsblk blkid wipefs grub-install nmcli ping curl; do command -v $t >/dev/null 2>&1 || echo MISSING:$t; done; echo TOOLS_DONE", 60)
         ck.check("DATA_OK" in tools and "INSTALLER_OK" in tools and "MISSING:" not in tools and "TOOLS_DONE" in tools,
                  "%s: /data, custom installer, disk/filesystem/network tools and nmcli present" % label, tools)
+        tui = q.run("grep -q 'video=1024x768' /proc/cmdline && echo RES_OK; command -v whiptail >/dev/null 2>&1 && echo WHIPTAIL_OK; command -v genisoimage >/dev/null 2>&1 && echo GENISO_OK; test -e /usr/share/OVMF/OVMF_CODE_4M.fd && test -e /usr/share/OVMF/OVMF_VARS_4M.fd && echo OVMF_OK", 20)
+        ck.check("RES_OK" in tui and "WHIPTAIL_OK" in tui and "GENISO_OK" in tui and "OVMF_OK" in tui,
+                 "%s: 1024x768 resolution, whiptail TUI, OVMF firmware and genisoimage present" % label, tui)
         if expect_wifi:
             wifi = q.run(
                 "for p in firmware-iwlwifi firmware-atheros firmware-realtek firmware-brcm80211 firmware-mediatek firmware-misc-nonfree firmware-libertas firmware-ti-connectivity firmware-zd1211 atmel-firmware wireless-regdb wpasupplicant iw rfkill; do "

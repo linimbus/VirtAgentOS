@@ -168,6 +168,22 @@ tbody tr:hover { background: rgba(79, 124, 255, 0.06); }
 .pci-item:hover { background: rgba(79, 124, 255, 0.1); }
 .pci-item input[type="checkbox"] { width: auto; margin: 3px 0 0; padding: 0; accent-color: var(--primary); box-shadow: none; flex: 0 0 auto; }
 .pci-item > span { display: flex; flex-direction: column; gap: 2px; min-width: 0; word-break: break-word; }
+
+/* VM create/edit extended form */
+.form-section-title {
+  margin: 20px 0 10px; padding-top: 14px; border-top: 1px solid var(--border);
+  font-size: 13px; font-weight: 600; color: var(--text);
+}
+.form-section-title:first-of-type { margin-top: 0; padding-top: 0; border-top: none; }
+.vm-row {
+  border: 1px solid var(--border); border-radius: 10px; background: #0a0f1f;
+  padding: 10px 12px; margin-top: 10px;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; align-items: end;
+}
+.vm-row .field { margin: 0; }
+.vm-row .field label { font-size: 11px; color: var(--muted); }
+.vm-row .field input, .vm-row .field select { padding: 7px 9px; font-size: 12px; }
+.vm-row-path { grid-column: 1 / -1; word-break: break-all; }
 .pci-empty { padding: 10px 12px; border: 1px dashed var(--border); border-radius: 8px; background: #0a0f1f; }
 
 /* stat cards */
@@ -267,3 +283,51 @@ tbody tr:hover { background: rgba(79, 124, 255, 0.06); }
 .update-progress-line { padding: 4px 0; }
 #update-source-url { font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace; }
 #update-overview .kv { grid-template-columns: 130px 1fr; }
+
+/* resource monitor */
+.monitor-page .card, .mon-grid > .card + .card { margin-top: 0; }
+.mon-select {
+  background: #0d1428; border: 1px solid var(--border); color: var(--text);
+  border-radius: 8px; padding: 7px 10px; outline: none; min-width: 150px;
+}
+.mon-select:focus { border-color: var(--primary); box-shadow: 0 0 0 3px rgba(79, 124, 255, 0.18); }
+.mon-select:disabled { opacity: 0.55; cursor: not-allowed; }
+.mon-chart-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+@media (max-width: 900px) { .mon-chart-grid { grid-template-columns: 1fr; } }
+.mon-chart {
+  border: 1px solid var(--border); border-radius: 10px; background: #0a0f1f;
+  padding: 10px 12px; min-width: 0;
+}
+.mon-chart-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; margin-bottom: 4px; }
+.mon-chart-head .chart-legend { display: inline-flex; gap: 10px; flex-wrap: wrap; }
+.chart-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+.mon-chart svg { width: 100%; height: auto; display: block; }
+.mon-chart .grid-line { stroke: rgba(147, 160, 196, 0.18); stroke-width: 1; }
+.mon-chart .axis-text { fill: var(--muted); font-size: 9px; font-family: "JetBrains Mono", Consolas, monospace; }
+.mon-chart-empty { display: grid; place-items: center; min-height: 140px; color: var(--muted); font-size: 12px; }
+.mon-core-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; margin-top: 10px; }
+.mon-core { background: #0a0f1f; border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; font-size: 11px; }
+.mon-core-head { display: flex; justify-content: space-between; gap: 6px; margin-bottom: 5px; }
+#mon-summary .card + .card { margin-top: 0; }
+#mon-policy-info .kv { grid-template-columns: 110px 1fr; }
+#mon-config .kv { grid-template-columns: 150px 1fr; }
+#mon-software .check-item:last-child { border-bottom: none; }
+#mon-network .table-wrap, #mon-disk .table-wrap, #mon-config-history .table-wrap { margin-top: 2px; }
+#mon-config-history td, #mon-config-history th { padding: 8px 10px; }
+
+/* scheduled tasks */
+.sched-form-card { margin-bottom: 0; }
+.sched-script {
+  font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+  font-size: 12px; line-height: 1.5; min-height: 170px; resize: vertical;
+}
+.sched-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+#sched-list .table-wrap { margin-top: 0; }
+#sched-form-msg { min-height: 18px; }
+.sched-run {
+  border: 1px solid var(--border); border-radius: 9px; background: #0a0f1f;
+  padding: 10px 12px; margin-top: 10px;
+}
+.sched-run:first-of-type { margin-top: 0; }
+.sched-run pre { margin-top: 9px; max-height: 260px; white-space: pre-wrap; word-break: break-word; }
+#sched-logs .card-title { margin-bottom: 12px; }

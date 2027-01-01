@@ -104,7 +104,7 @@ Section: admin
 Priority: optional
 Architecture: amd64
 Maintainer: VirtAgentOS <virtagentos@local>
-Depends: libvirt-daemon-system, libvirt-clients, qemu-system-x86, qemu-utils, iproute2, iputils-ping, bridge-utils, jq, unzip, curl, ca-certificates, systemd, parted, gdisk, xfsprogs, btrfs-progs, dosfstools, e2fsprogs, util-linux, fdisk, grub-efi-amd64-bin, grub-pc-bin, grub2-common
+Depends: libvirt-daemon-system, libvirt-clients, qemu-system-x86, qemu-utils, ovmf, genisoimage, iproute2, iputils-ping, bridge-utils, jq, unzip, curl, ca-certificates, systemd, parted, gdisk, xfsprogs, btrfs-progs, dosfstools, e2fsprogs, util-linux, whiptail, fdisk, grub-efi-amd64-bin, grub-pc-bin, grub2-common
 Description: VirtAgentOS management daemon, CLI and Web console
  VirtAgentOS virtualization management platform (virtagentd, virtagent CLI,
  Web console, VNC proxy and update helpers) packaged for Debian 13.

@@ -23,11 +23,13 @@ type App struct {
 	Events    *EventLog
 	Audit     *AuditLog
 	Tasks     *TaskManager
+	Schedules *ScheduleService
 	Auth      *AuthService
 	Net       *NetworkService
 	Images    *ImageService
 	Files     *FileService
 	PCI       *PCIService
+	Monitor   *MonitorService
 	VMs       *VMService
 	VNCShare  *VNCShareManager
 	Update    *UpdateService
@@ -70,6 +72,8 @@ func NewApp(cfg config.Config, logger *log.Logger) (*App, error) {
 	app.Update = NewUpdateService(app)
 	app.Update.MarkBootCompleted()
 	app.Tasks.Prune(200)
+	app.Schedules = NewScheduleService(app)
+	logger.Printf("定时任务服务已加载（%d 个任务）", len(app.Schedules.List()))
 
 	if ver, err := app.LV.Ping(); err != nil {
 		logger.Printf("WARN libvirt 暂不可用 (%s): %v", cfg.LibvirtSocket, err)
@@ -83,6 +87,13 @@ func NewApp(cfg config.Config, logger *log.Logger) (*App, error) {
 	} else {
 		logger.Printf("默认桥接网络 %s (%s) 就绪", cfg.Bridge, cfg.BridgeCIDR)
 	}
+	app.VMs.AutoStartVMs()
+	monitor, err := NewMonitorService(app)
+	if err != nil {
+		return nil, err
+	}
+	app.Monitor = monitor
+	logger.Printf("系统资源监控已启动（SQLite: %s，采样间隔 %s）", monitor.cfg.MonitorDBPath(), monitor.cfg.MonitorInterval)
 	logger.Printf("加速模式: %s (accel=%s)", app.accelDescription(), app.accel())
 	return app, nil
 }
@@ -158,6 +169,9 @@ func (a *App) accel() string {
 }
 
 func (a *App) Close() {
+	if a != nil && a.Monitor != nil {
+		a.Monitor.Close()
+	}
 	if a != nil && a.VNCShare != nil {
 		a.VNCShare.Close()
 	}
@@ -172,6 +186,12 @@ func (a *App) accelDescription() string {
 
 // RunBackground periodically reconciles VM state with libvirt and self-heals managed bridges.
 func (a *App) RunBackground(ctx context.Context) {
+	if a.Monitor != nil {
+		go a.Monitor.Run(ctx)
+	}
+	if a.Schedules != nil {
+		go a.Schedules.Run(ctx)
+	}
 	interval := a.Cfg.StatusSyncEvery
 	if interval <= 0 {
 		interval = 2 * time.Second

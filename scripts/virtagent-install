@@ -38,6 +38,15 @@ SSH_KEYS_FILE="/tmp/virtagent-ssh-keys.$$"
 : > "$SSH_KEYS_FILE"
 SSH_KEY_COUNT=0
 SSH_KEY_SOURCES_DESC=""
+TUI_MODE=0
+TUI_ACTIVE=0
+TUI_RESULT=""
+TUI_VALUE=""
+TUI_GAUGE_ACTIVE=0
+TUI_GAUGE_PID=""
+TUI_GAUGE_FIFO=""
+TUI_BACKTITLE="VirtAgentOS Installer - Debian 13 (Trixie)"
+TUI_COLORS='root=white,blue;window=white,blue;border=white,blue;shadow=black,black;title=white,blue;button=black,lightgray;actbutton=black,cyan;compactbutton=black,lightgray;actcompactbutton=black,cyan;label=white,blue;listbox=white,blue;actlistbox=white,red;checkbox=white,blue;actcheckbox=white,red;entry=black,lightgray;disentry=darkgray,lightgray;helpline=black,cyan;roottext=white,blue;textbox=white,blue;acttextbox=black,lightgray'
 
 DISK=""
 BOOT="auto"
@@ -96,7 +105,9 @@ Without --yes, the interactive installation wizard starts:
      public keys from GitHub/GitLab/Gitee/Codeberg usernames or a custom URL and add them to
      root's authorized_keys;
   6) Set the root user password (hidden input, confirmation required);
-  7) Review the summary, type yes to start installation, then reboot into the installed system.
+  7) Review the summary, confirm Install to start installation, then reboot into the installed system.
+
+The interactive wizard uses a Debian-installer style full-screen TUI (whiptail/newt).
 
 Options:
   --disk DEV              Target disk, e.g. /dev/vda, /dev/sda, /dev/nvme0n1
@@ -159,10 +170,32 @@ EOF
 die() {
 	echo "Error: $*" >&2
 	[ -s "$LOG" ] && tail -20 "$LOG" >&2
+	if [ "${TUI_MODE:-0}" = "1" ]; then
+		if [ "${TUI_GAUGE_ACTIVE:-0}" = "1" ]; then
+			tui_progress_stop
+		fi
+		if [ -t 0 ] && [ -t 1 ]; then
+			_die_tail="$(tail -n 12 "$LOG" 2>/dev/null || true)"
+			TUI_ACTIVE=0
+			if [ "${TUI_GAUGE_ACTIVE:-0}" = "0" ] && [ -n "$_die_tail" ]; then
+				tui_msgbox "Installation failed" "Error: $*
+
+$_die_tail" 20 76 || true
+			else
+				tui_msgbox "Installer error" "Error: $*" 12 76 || true
+			fi
+		fi
+	fi
 	exit 1
 }
 
-info() { echo "$*"; }
+info() {
+	if [ "${TUI_ACTIVE:-0}" = "1" ]; then
+		printf '%s\n' "$*" >> "$LOG"
+	else
+		echo "$*"
+	fi
+}
 
 ask() {
 	# ask <prompt> <default>; prints answer to stdout
@@ -199,6 +232,114 @@ ask_secret() {
 	fi
 	_sans="$(printf '%s' "$_sans" | tr -d '\r')"
 	printf '%s' "$_sans"
+}
+
+# ---------- Debian-installer style TUI (whiptail/newt) ----------
+tui_init() {
+	# Force the Linux console terminfo so newt/whiptail always enables 8-color
+	# rendering (serial getty sessions may default to a monochrome TERM).
+	TERM=linux
+	export TERM
+	# Serial consoles often report 0x0; give whiptail/newt a safe 80x24 canvas.
+	if command -v stty >/dev/null 2>&1; then
+		set -- $(stty size 2>/dev/null || true)
+		_tui_rows="${1:-0}"
+		_tui_cols="${2:-0}"
+		case "$_tui_rows:$_tui_cols" in
+			*[!0-9:]*|":") _tui_rows=0; _tui_cols=0 ;;
+		esac
+		if [ -z "$_tui_rows" ] || [ "$_tui_rows" -lt 20 ] || [ "$_tui_cols" -lt 76 ]; then
+			stty rows 24 cols 80 2>/dev/null || true
+		fi
+	fi
+	if [ -z "${NEWT_COLORS:-}" ]; then
+		NEWT_COLORS="$TUI_COLORS"
+		export NEWT_COLORS
+	fi
+}
+
+tui_capture() {
+	TUI_RESULT="$(whiptail --backtitle "$TUI_BACKTITLE" "$@" 3>&1 1>&2 2>&3)"
+}
+
+tui_msgbox() {
+	_tmui_title="$1"; _tmui_text="$2"; _tmui_h="${3:-14}"; _tmui_w="${4:-76}"
+	whiptail --backtitle "$TUI_BACKTITLE" --title "$_tmui_title" --msgbox "$_tmui_text" "$_tmui_h" "$_tmui_w"
+}
+
+tui_infobox() {
+	_tmui_title="$1"; _tmui_text="$2"; _tmui_h="${3:-12}"; _tmui_w="${4:-76}"
+	whiptail --backtitle "$TUI_BACKTITLE" --title "$_tmui_title" --infobox "$_tmui_text" "$_tmui_h" "$_tmui_w"
+}
+
+tui_yesno() {
+	_tyn_title="$1"; _tyn_text="$2"; _tyn_h="${3:-14}"; _tyn_w="${4:-76}"
+	_tyn_yes="${5:-Yes}"; _tyn_no="${6:-No}"; _tyn_def="${7:-yes}"
+	set -- --title "$_tyn_title" --yesno "$_tyn_text" "$_tyn_h" "$_tyn_w" \
+		--yes-button "$_tyn_yes" --no-button "$_tyn_no"
+	if [ "$_tyn_def" = "no" ]; then
+		set -- "$@" --defaultno
+	fi
+	whiptail --backtitle "$TUI_BACKTITLE" "$@"
+}
+
+tui_inputbox() {
+	_tin_title="$1"; _tin_text="$2"; _tin_def="${3:-}"; _tin_h="${4:-10}"; _tin_w="${5:-76}"
+	tui_capture --title "$_tin_title" --inputbox "$_tin_text" "$_tin_h" "$_tin_w" "$_tin_def"
+}
+
+tui_passwordbox() {
+	tui_capture --title "$1" --passwordbox "$2" "${3:-10}" "${4:-76}"
+}
+
+tui_menu() {
+	_tmenu_title="$1"; _tmenu_text="$2"; _tmenu_h="$3"; _tmenu_w="$4"
+	_tmenu_lh="$5"; _tmenu_def="$6"; shift 6
+	if [ -n "$_tmenu_def" ]; then
+		TUI_RESULT="$(whiptail --backtitle "$TUI_BACKTITLE" --title "$_tmenu_title" \
+			--cancel-button Back --ok-button Select --default-item "$_tmenu_def" \
+			--menu "$_tmenu_text" "$_tmenu_h" "$_tmenu_w" "$_tmenu_lh" "$@" 3>&1 1>&2 2>&3)"
+	else
+		TUI_RESULT="$(whiptail --backtitle "$TUI_BACKTITLE" --title "$_tmenu_title" \
+			--cancel-button Back --ok-button Select \
+			--menu "$_tmenu_text" "$_tmenu_h" "$_tmenu_w" "$_tmenu_lh" "$@" 3>&1 1>&2 2>&3)"
+	fi
+}
+
+tui_abort_wizard() {
+	tui_msgbox "Installer" "Installation cancelled." 10 76 || true
+	exit 0
+}
+
+tui_progress_start() {
+	[ "$TUI_MODE" = "1" ] || return 0
+	TUI_GAUGE_FIFO="/tmp/virtagent-tui-gauge.$$"
+	rm -f "$TUI_GAUGE_FIFO"
+	mkfifo "$TUI_GAUGE_FIFO" 2>/dev/null || return 1
+	whiptail --backtitle "$TUI_BACKTITLE" --title "Installing VirtAgentOS" \
+		--gauge "Installing VirtAgentOS to $DISK ...\n\nPlease wait." 12 76 0 < "$TUI_GAUGE_FIFO" &
+	TUI_GAUGE_PID=$!
+	exec 9>"$TUI_GAUGE_FIFO"
+	printf '2\n' >&9 2>/dev/null || true
+	TUI_GAUGE_ACTIVE=1
+}
+
+tui_progress() {
+	[ "${TUI_GAUGE_ACTIVE:-0}" = "1" ] || return 0
+	printf '%s\n' "$1" >&9 2>/dev/null || true
+}
+
+tui_progress_stop() {
+	if [ "${TUI_GAUGE_ACTIVE:-0}" = "1" ]; then
+		TUI_GAUGE_ACTIVE=0
+		exec 9>&- 2>/dev/null || true
+		if [ -n "${TUI_GAUGE_PID:-}" ]; then
+			wait "$TUI_GAUGE_PID" 2>/dev/null || true
+		fi
+		TUI_GAUGE_PID=""
+		[ -n "${TUI_GAUGE_FIFO:-}" ] && rm -f "$TUI_GAUGE_FIFO"
+		TUI_GAUGE_FIFO=""
+	fi
 }
 
 prompt_root_password() {
@@ -632,6 +773,23 @@ setup_network_plan() {
 	# Interactive wizard: choose primary NIC, then configure each detected NIC
 	# (unless already configured by --net).
 	if [ "$YES" = "0" ] && [ "$QUICK" = "0" ] && [ -t 0 ]; then
+		if [ "$TUI_MODE" = "1" ]; then
+			tui_choose_primary_nic "$_nics"
+			_order=""
+			[ -n "$PRIMARY_NIC" ] && _order="$PRIMARY_NIC"
+			for _wi in $_nics; do
+				[ "$_wi" = "$PRIMARY_NIC" ] && continue
+				_order="$_order $_wi"
+			done
+			for _wi in $_order; do
+				[ -f "$NET_STAGE/$_wi" ] && continue
+				if [ "$_wi" = "$PRIMARY_NIC" ]; then
+					tui_configure_nic "$_wi" 1
+				else
+					tui_configure_nic "$_wi" 0
+				fi
+			done
+		else
 		choose_primary_nic "$_nics"
 		_order=""
 		[ -n "$PRIMARY_NIC" ] && _order="$PRIMARY_NIC"
@@ -693,6 +851,7 @@ setup_network_plan() {
 					;;
 			esac
 		done
+		fi
 	fi
 	# Default remaining detected NICs to DHCP (including non-interactive mode).
 	for _di in $_nics; do
@@ -1100,6 +1259,620 @@ apply_ssh_authorized_keys() {
 	info "  root authorized_keys: $(grep -c . "$TARGET_MNT/root/.ssh/authorized_keys" 2>/dev/null || echo 0) key(s)"
 }
 
+# ---------- TUI wizard screens (Debian-installer style with whiptail/newt) ----------
+tui_select_disk() {
+	while :; do
+		_dl="$(detect_disks)"
+		_td_first=""
+		set --
+		if [ -n "$_dl" ]; then
+			while IFS=' ' read -r _dn _ds _dm; do
+				[ -n "$_dn" ] || continue
+				_td_dev="/dev/$_dn"
+				_td_desc="$_td_dev  $_ds"
+				[ -n "$_dm" ] && _td_desc="$_td_desc  $_dm"
+				set -- "$@" "$_td_dev" "$_td_desc"
+				[ -n "$_td_first" ] || _td_first="$_td_dev"
+			done <<EOF
+$_dl
+EOF
+		fi
+		set -- "$@" "__manual__" "Enter device path manually..."
+		_td_def="${DISK:-$_td_first}"
+		[ -n "$_td_def" ] || _td_def="__manual__"
+		if tui_menu "Select target disk" "Select target disk for VirtAgentOS.
+
+WARNING: All data on the selected disk will be erased." 18 76 8 "$_td_def" "$@"; then
+			if [ "$TUI_RESULT" = "__manual__" ]; then
+				if tui_inputbox "Select target disk" "Enter target disk device (e.g. /dev/vda):" "/dev/vda"; then
+					DISK="$TUI_RESULT"
+					case "$DISK" in
+						/dev/*) break ;;
+						*) tui_msgbox "Invalid target disk" "Target disk must be a /dev/... block device path." 10 76 || true ;;
+					esac
+				else
+					tui_abort_wizard
+				fi
+			else
+				DISK="$TUI_RESULT"
+				break
+			fi
+		else
+			tui_abort_wizard
+		fi
+	done
+}
+
+tui_list_partitions() {
+	lsblk -nr -o NAME,SIZE,TYPE,FSTYPE 2>/dev/null | while read -r _pn _ps _pt _pf; do
+		case "$_pt" in
+			part)
+				printf '/dev/%s %s %s\n' "$_pn" "$_ps" "${_pf:-}"
+				;;
+		esac
+	done
+}
+
+tui_select_partition() {
+	_tsp_title="$1"; _tsp_text="$2"; _tsp_req="$3"; _tsp_def="$4"; shift 4
+	_tsp_excl=""
+	for _tsp_ex in "$@"; do
+		[ -n "$_tsp_ex" ] || continue
+		_tsp_excl="${_tsp_excl}${_tsp_excl:+ }$_tsp_ex"
+	done
+	_tsp_excl=" $_tsp_excl "
+	while :; do
+		set --
+		_tsp_first=""
+		_tsp_list="$(tui_list_partitions)"
+		if [ -n "$_tsp_list" ]; then
+			while IFS=' ' read -r _sp_dev _sp_size _sp_fs; do
+				[ -n "$_sp_dev" ] || continue
+				case "$_tsp_excl" in *" $_sp_dev "*) continue ;; esac
+				_sp_desc="$_sp_dev  $_sp_size"
+				[ -n "$_sp_fs" ] && _sp_desc="$_sp_desc  $_sp_fs"
+				set -- "$@" "$_sp_dev" "$_sp_desc"
+				[ -n "$_tsp_first" ] || _tsp_first="$_sp_dev"
+			done <<EOF
+$_tsp_list
+EOF
+		fi
+		if [ "$_tsp_req" != "1" ]; then
+			set -- "$@" "__none__" "Do not use a partition"
+		fi
+		set -- "$@" "__manual__" "Enter device path manually..."
+		_sp_default="$_tsp_def"
+		if [ -z "$_sp_default" ]; then
+			if [ "$_tsp_req" = "1" ]; then
+				_sp_default="$_tsp_first"
+				[ -n "$_sp_default" ] || _sp_default="__manual__"
+			else
+				_sp_default="__none__"
+			fi
+		fi
+		if tui_menu "$_tsp_title" "$_tsp_text" 18 76 10 "$_sp_default" "$@"; then
+			_sp_sel="$TUI_RESULT"
+		else
+			tui_abort_wizard
+		fi
+		if [ "$_sp_sel" = "__none__" ]; then
+			TUI_VALUE=""
+			return 0
+		fi
+		if [ "$_sp_sel" = "__manual__" ]; then
+			if tui_inputbox "$_tsp_title" "Enter partition device path (e.g. /dev/vda1):" ""; then
+				_sp_manual="$TUI_RESULT"
+			else
+				tui_abort_wizard
+			fi
+			if [ -z "$_sp_manual" ] && [ "$_tsp_req" != "1" ]; then
+				TUI_VALUE=""
+				return 0
+			fi
+			if [ -b "$_sp_manual" ]; then
+				TUI_VALUE="$_sp_manual"
+				return 0
+			fi
+			tui_msgbox "Invalid partition" "Partition device does not exist or is not a block device: $_sp_manual" 10 76 || true
+			continue
+		fi
+		TUI_VALUE="$_sp_sel"
+		return 0
+	done
+}
+
+tui_manual_partition_select() {
+	while :; do
+		set -- \
+			"parted" "Run parted (interactive partition management)" \
+			"fdisk" "Run fdisk (MBR/GPT partition editor)" \
+			"gdisk" "Run gdisk (GPT partition editor)" \
+			"sfdisk" "Run sfdisk (scriptable partition editor)" \
+			"lsblk" "Show all block devices and partition information" \
+			"continue" "Continue with current partitions"
+		if tui_menu "Manual partitioning" "Disk: $DISK
+Use a disk tool to create/modify partitions, then continue to select existing partitions." 18 76 8 "continue" "$@"; then
+			_mps_choice="$TUI_RESULT"
+		else
+			return 1
+		fi
+		case "$_mps_choice" in
+			parted|fdisk|gdisk|sfdisk)
+				if command -v "$_mps_choice" >/dev/null 2>&1; then
+					clear 2>/dev/null || true
+					"$_mps_choice" "$DISK" || true
+					printf '\nPress Enter to return to the installer...'
+					IFS= read -r _mps_dummy || true
+				else
+					tui_msgbox "Manual partitioning" "$_mps_choice is not installed." 10 76 || true
+				fi
+				;;
+			lsblk)
+				_mps_out="$(lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT 2>&1 || true)"
+				tui_msgbox "Block devices" "$_mps_out" 20 76 || true
+				;;
+			continue)
+				break
+				;;
+		esac
+		if command -v partprobe >/dev/null 2>&1; then partprobe "$DISK" 2>/dev/null || true; fi
+		if command -v udevadm >/dev/null 2>&1; then udevadm settle 2>/dev/null || true; fi
+		sleep 1
+	done
+	tui_select_partition "Root partition" "Select the root (/) partition. The selected partition will be formatted." 1 "" ""
+	EXISTING_ROOT="$TUI_VALUE"
+	tui_select_partition "Data partition" "Select the /data partition (optional). The selected partition will be formatted." 0 "__none__" "$EXISTING_ROOT"
+	EXISTING_DATA="$TUI_VALUE"
+	if [ "$BOOT" = "uefi" ]; then
+		tui_select_partition "EFI System Partition" "Select the EFI System Partition (required for UEFI; formatted vfat)." 1 "" "$EXISTING_ROOT" "$EXISTING_DATA"
+		EXISTING_EFI="$TUI_VALUE"
+	else
+		EXISTING_EFI=""
+	fi
+	tui_select_partition "Swap partition" "Select an optional swap partition. The selected partition will be formatted." 0 "__none__" "$EXISTING_ROOT" "$EXISTING_DATA" "$EXISTING_EFI"
+	EXISTING_SWAP="$TUI_VALUE"
+	EXISTING_MODE=1
+	return 0
+}
+
+tui_ask_valid_size() {
+	_tavs_prompt="$1"; _tavs_def="$2"; _tavs_min="$3"; _tavs_rest="$4"; _tavs_empty="$5"; _tavs_label="$6"
+	while :; do
+		if ! tui_inputbox "Partition size" "$_tavs_prompt" "$_tavs_def"; then
+			return 1
+		fi
+		_tavs_val="$TUI_RESULT"
+		if [ -z "$_tavs_val" ]; then
+			if [ "$_tavs_empty" = "1" ]; then
+				TUI_VALUE=""
+				return 0
+			fi
+			tui_msgbox "Invalid partition size" "$_tavs_label size cannot be empty." 10 76 || true
+			continue
+		fi
+		case "$_tavs_val" in
+			*[!0-9]*) ;;
+			*)
+				tui_msgbox "Invalid partition size" "Please include a unit (G or M), e.g. ${_tavs_val}G or ${_tavs_val}M" 10 76 || true
+				continue
+				;;
+		esac
+		_tavs_mib="$(parse_size_mib "$_tavs_val")" || {
+			tui_msgbox "Invalid partition size" "Invalid $_tavs_label size: $_tavs_val (use a number with a G/M suffix, e.g. 4G or 512M)" 10 76 || true
+			continue
+		}
+		if [ "$_tavs_mib" = "rest" ]; then
+			if [ "$_tavs_rest" = "1" ]; then
+				TUI_VALUE="rest"
+				return 0
+			fi
+			tui_msgbox "Invalid partition size" "$_tavs_label size does not support rest/all; specify a fixed size (e.g. 4G)" 10 76 || true
+			continue
+		fi
+		if ! is_uint "$_tavs_mib" || [ "$_tavs_mib" -lt "$_tavs_min" ]; then
+			tui_msgbox "Invalid partition size" "$_tavs_label size is too small (${_tavs_mib} MiB); minimum is ${_tavs_min} MiB. Use a G/M suffix, e.g. 4G for 4 GiB" 10 76 || true
+			continue
+		fi
+		TUI_VALUE="$_tavs_val"
+		return 0
+	done
+}
+
+tui_ask_valid_fs() {
+	_tfsv_prompt="$1"; _tfsv_def="$2"; _tfsv_label="$3"; shift 3
+	_tfsv_allowed="$*"
+	_tfsv_norm="$(norm_fs "$_tfsv_def" 2>/dev/null)" || _tfsv_norm=""
+	set --
+	_tfsv_count=0
+	_tfsv_first=""
+	for _tfsv_fs in $_tfsv_allowed; do
+		case "$_tfsv_fs" in
+			ext4) _tfsv_desc="ext4 - Linux filesystem" ;;
+			xfs) _tfsv_desc="xfs - high-performance filesystem" ;;
+			btrfs) _tfsv_desc="btrfs - copy-on-write filesystem" ;;
+			vfat) _tfsv_desc="vfat - FAT32 filesystem" ;;
+			*) _tfsv_desc="$_tfsv_fs" ;;
+		esac
+		set -- "$@" "$_tfsv_fs" "$_tfsv_desc"
+		_tfsv_count=$((_tfsv_count + 1))
+		[ -n "$_tfsv_first" ] || _tfsv_first="$_tfsv_fs"
+	done
+	case "$_tfsv_norm" in
+		ext4|xfs|btrfs|vfat) ;;
+		*) _tfsv_norm="$_tfsv_first" ;;
+	esac
+	if tui_menu "Filesystem" "$_tfsv_prompt" 14 76 "$_tfsv_count" "$_tfsv_norm" "$@"; then
+		TUI_VALUE="$TUI_RESULT"
+		return 0
+	fi
+	return 1
+}
+
+tui_wizard_partitioning() {
+	if [ "$BOOT_SET" = "0" ]; then
+		if tui_menu "Boot mode" "Select boot mode (bios/uefi):" 12 76 3 "$BOOT" \
+			"bios" "BIOS/legacy boot (GRUB i386-pc)" \
+			"uefi" "UEFI boot (GPT + EFI System Partition)"; then
+			BOOT="$TUI_RESULT"
+		else
+			tui_abort_wizard
+		fi
+	fi
+	case "$BOOT" in bios|uefi) ;; *) die "Invalid boot mode: $BOOT" ;; esac
+	if [ "$BOOT" = "uefi" ]; then
+		LAYOUT="gpt"
+	elif [ "$LAYOUT_SET" = "0" ]; then
+		if tui_menu "Partition table" "Select partition table (mbr/gpt):" 12 76 3 "$LAYOUT" \
+			"mbr" "MBR (DOS) partition table" \
+			"gpt" "GPT partition table"; then
+			LAYOUT="$TUI_RESULT"
+		else
+			tui_abort_wizard
+		fi
+	fi
+	case "$LAYOUT" in mbr|gpt) ;; *) die "Invalid partition table: $LAYOUT" ;; esac
+	if [ "$BOOT" = "uefi" ] && [ "$LAYOUT" != "gpt" ]; then
+		die "UEFI boot requires a GPT partition table"
+	fi
+	if [ "$EXISTING_MODE" = "0" ]; then
+		while :; do
+			if tui_menu "Partitioning method" "Select partitioning method for $DISK:" 14 76 3 "auto" \
+				"auto" "Automatic partitioning (customize root/data sizes, swap and filesystems)" \
+				"manual" "Manual partitioning / reuse existing partitions (parted/fdisk/gdisk/sfdisk)"; then
+				_twp_pmode="$TUI_RESULT"
+			else
+				tui_abort_wizard
+			fi
+			case "$_twp_pmode" in
+				manual)
+					if tui_manual_partition_select; then
+						break
+					fi
+					;;
+				*)
+					EXISTING_MODE=0
+					break
+					;;
+			esac
+		done
+	fi
+	if [ "$EXISTING_MODE" = "0" ]; then
+		if [ "$DATA_FS" = "" ] && [ -z "$DATA_SIZE" ]; then
+			if tui_yesno "Data partition" "Create a separate /data data partition?" 12 76 "Yes" "No" "yes"; then
+				tui_ask_valid_size "Data partition size (e.g. 2G; leave empty/rest to use remaining space):" "rest" 16 1 0 "Data partition" || tui_abort_wizard
+				DATA_SIZE="$TUI_VALUE"
+				tui_ask_valid_fs "Data partition filesystem ext4/xfs/btrfs/vfat (default ext4):" "ext4" "Data partition" ext4 xfs btrfs vfat || tui_abort_wizard
+				DATA_FS="$TUI_VALUE"
+			fi
+		fi
+		if [ -n "$DATA_FS" ] && [ -z "$DATA_SIZE" ]; then
+			tui_ask_valid_size "Data partition size (e.g. 2G; leave empty/rest to use remaining space):" "rest" 16 1 0 "Data partition" || tui_abort_wizard
+			DATA_SIZE="$TUI_VALUE"
+		fi
+		if [ -n "$DATA_SIZE" ] && [ -z "$DATA_FS" ]; then
+			tui_ask_valid_fs "Data partition filesystem ext4/xfs/btrfs/vfat (default ext4):" "ext4" "Data partition" ext4 xfs btrfs vfat || tui_abort_wizard
+			DATA_FS="$TUI_VALUE"
+		fi
+		if [ -z "$ROOT_SIZE" ]; then
+			if [ -n "$DATA_SIZE" ]; then
+				tui_ask_valid_size "Root partition size (e.g. 4G; leave empty for auto: 4G on large disks, otherwise automatic):" "" 64 1 1 "Root partition" || tui_abort_wizard
+			else
+				tui_ask_valid_size "Root partition size (e.g. 4G; leave empty/rest to use remaining space):" "rest" 64 1 0 "Root partition" || tui_abort_wizard
+			fi
+			ROOT_SIZE="$TUI_VALUE"
+		fi
+		if [ -z "$SWAP_SIZE" ]; then
+			tui_ask_valid_size "SWAP partition size (optional, e.g. 1G; leave empty for none):" "" 1 0 1 "SWAP partition" || tui_abort_wizard
+			SWAP_SIZE="$TUI_VALUE"
+		fi
+		if [ "$BOOT" = "uefi" ] && [ "$EFI_SIZE_SET" = "0" ]; then
+			tui_ask_valid_size "EFI System Partition size (default 64M):" "$EFI_SIZE" 33 0 0 "EFI System Partition" || tui_abort_wizard
+			EFI_SIZE="$TUI_VALUE"
+		fi
+	fi
+	if [ "$ROOT_FS_SET" = "0" ]; then
+		tui_ask_valid_fs "Root partition filesystem ext4/xfs/btrfs (default $ROOT_FS):" "$ROOT_FS" "Root partition" ext4 xfs btrfs || tui_abort_wizard
+		ROOT_FS="$TUI_VALUE"
+	fi
+	if [ "$EXISTING_MODE" = "1" ] && [ -n "$EXISTING_DATA" ] && [ -z "$DATA_FS" ]; then
+		tui_ask_valid_fs "Data partition filesystem ext4/xfs/btrfs/vfat (default ext4):" "ext4" "Data partition" ext4 xfs btrfs vfat || tui_abort_wizard
+		DATA_FS="$TUI_VALUE"
+	fi
+}
+
+tui_choose_primary_nic() {
+	_tnic_list="$1"
+	[ -n "$_tnic_list" ] || return 0
+	set --
+	_tnic_i=0
+	_tnic_def=""
+	for _tnic in $_tnic_list; do
+		_tnic_i=$((_tnic_i + 1))
+		_tmac="$(cat "/sys/class/net/$_tnic/address" 2>/dev/null || echo '-')"
+		_tstate="$(cat "/sys/class/net/$_tnic/operstate" 2>/dev/null || echo 'unknown')"
+		_tip="$(ip -4 -o addr show dev "$_tnic" 2>/dev/null | awk '{printf "%s%s", (n++ ? "," : ""), $4}')"
+		set -- "$@" "$_tnic" "$_tnic  MAC=$_tmac  state=$_tstate${_tip:+  IP=$_tip}"
+		[ -n "$_tnic_def" ] || _tnic_def="$_tnic"
+	done
+	if [ -n "$PRIMARY_NIC" ]; then
+		case " $_tnic_list " in
+			*" $PRIMARY_NIC "*) _tnic_def="$PRIMARY_NIC" ;;
+		esac
+	fi
+	if tui_menu "Primary NIC" "Select the primary NIC (for management access / preferred default route):" 16 76 "$_tnic_i" "$_tnic_def" "$@"; then
+		PRIMARY_NIC="$TUI_RESULT"
+	else
+		tui_abort_wizard
+	fi
+}
+
+tui_configure_nic() {
+	_tcn_iface="$1"; _tcn_primary="$2"
+	if [ "$_tcn_primary" = "1" ]; then
+		_tcn_text="Configuring primary NIC $_tcn_iface.
+Select IPv4 configuration method:"
+		set -- "dhcp" "DHCP (automatic)" "static" "Static IP (IPv4/CIDR, gateway, DNS)"
+	else
+		_tcn_text="Configuring NIC $_tcn_iface.
+Select IPv4 configuration method:"
+		set -- "dhcp" "DHCP (automatic)" "static" "Static IP (IPv4/CIDR, gateway, DNS)" "none" "Do not configure"
+	fi
+	if ! tui_menu "Network configuration" "$_tcn_text" 14 76 3 "dhcp" "$@"; then
+		tui_abort_wizard
+	fi
+	_tcn_mode="$TUI_RESULT"
+	case "$_tcn_mode" in
+		static)
+			while :; do
+				if ! tui_inputbox "Network configuration" "Static IP/CIDR for $_tcn_iface (e.g. 192.168.1.50/24):" ""; then tui_abort_wizard; fi
+				_tcn_addr="$TUI_RESULT"
+				if valid_cidr "$_tcn_addr"; then break; fi
+				tui_msgbox "Invalid static IP" "Invalid address format; enter IPv4/CIDR (e.g. 192.168.1.50/24)." 10 76 || true
+			done
+			while :; do
+				if ! tui_inputbox "Network configuration" "Gateway for $_tcn_iface (optional):" ""; then tui_abort_wizard; fi
+				_tcn_gw="$TUI_RESULT"
+				[ -z "$_tcn_gw" ] && break
+				if valid_ipv4 "$_tcn_gw"; then break; fi
+				tui_msgbox "Invalid gateway" "Invalid gateway address: $_tcn_gw" 10 76 || true
+			done
+			while :; do
+				if ! tui_inputbox "Network configuration" "DNS for $_tcn_iface (optional; separate multiple with spaces or semicolons):" ""; then tui_abort_wizard; fi
+				_tcn_dns_in="$TUI_RESULT"
+				_tcn_dns=""
+				_tcn_dns_bad=""
+				if [ -n "$_tcn_dns_in" ]; then
+					_tcn_dns_tokens="$(printf '%s' "$_tcn_dns_in" | tr ';,' '  ')"
+					for _tcn_x in $_tcn_dns_tokens; do
+						if valid_ipv4 "$_tcn_x"; then
+							_tcn_dns="${_tcn_dns}${_tcn_dns:+ }$_tcn_x"
+						else
+							_tcn_dns_bad="$_tcn_x"
+							break
+						fi
+					done
+				fi
+				if [ -z "$_tcn_dns_bad" ]; then break; fi
+				tui_msgbox "Invalid DNS" "Invalid DNS address: $_tcn_dns_bad" 10 76 || true
+			done
+			write_net_cfg "$_tcn_iface" static "$_tcn_addr" "$_tcn_gw" "$_tcn_dns"
+			;;
+		none)
+			if [ "$_tcn_primary" = "1" ]; then
+				write_net_cfg "$_tcn_iface" dhcp "" "" ""
+			else
+				write_net_cfg "$_tcn_iface" none "" "" ""
+			fi
+			;;
+		*)
+			write_net_cfg "$_tcn_iface" dhcp "" "" ""
+			;;
+	esac
+}
+
+tui_prompt_public_key_sources() {
+	while :; do
+		set -- \
+			"github" "GitHub username (https://github.com/<username>.keys)" \
+			"gitlab" "GitLab username (https://gitlab.com/<username>.keys)" \
+			"gitee" "Gitee username (https://gitee.com/<username>.keys)" \
+			"codeberg" "Codeberg username (https://codeberg.org/<username>.keys)" \
+			"url" "Custom public key URL" \
+			"done" "Done / skip public key lookup"
+		if tui_menu "Root SSH public keys" "Select public key source. Public keys are fetched after the network connectivity check and added to root's authorized_keys." 16 76 7 "done" "$@"; then
+			_pk_choice="$TUI_RESULT"
+		else
+			break
+		fi
+		case "$_pk_choice" in
+			github) _pk_kind="github"; _pk_prompt="GitHub username:" ;;
+			gitlab) _pk_kind="gitlab"; _pk_prompt="GitLab username:" ;;
+			gitee) _pk_kind="gitee"; _pk_prompt="Gitee username:" ;;
+			codeberg) _pk_kind="codeberg"; _pk_prompt="Codeberg username:" ;;
+			url) _pk_kind="url"; _pk_prompt="Public key URL (https://... or http://...):" ;;
+			done) break ;;
+			*) continue ;;
+		esac
+		if ! tui_inputbox "Root SSH public keys" "$_pk_prompt" ""; then break; fi
+		_pk_value="$(printf '%s' "$TUI_RESULT" | tr -d '\r\t')"
+		if [ -z "$_pk_value" ]; then
+			tui_msgbox "Root SSH public keys" "Value cannot be empty." 10 76 || true
+			continue
+		fi
+		_pk_out="/tmp/virtagent-ssh-tui.$$.out"
+		: > "$_pk_out"
+		fetch_ssh_keys "${_pk_kind}:${_pk_value}" >"$_pk_out" 2>&1
+		_pk_rc=$?
+		_pk_msg="$(cat "$_pk_out" 2>/dev/null || true)"
+		rm -f "$_pk_out"
+		if [ "$_pk_rc" -eq 0 ]; then
+			tui_msgbox "Root SSH public keys" "${_pk_msg:-SSH public keys added.}" 12 76 || true
+		else
+			if tui_yesno "Root SSH public keys" "Public key lookup failed.
+
+${_pk_msg:-Unknown error}
+
+Try another source?" 14 76 "Yes" "No" "yes"; then
+				continue
+			fi
+			break
+		fi
+	done
+}
+
+tui_network_connectivity_and_keys() {
+	whiptail --backtitle "$TUI_BACKTITLE" --title "Network connectivity" \
+		--infobox "Checking network connectivity: ping github.com ..." 8 76
+	if network_ping_github; then
+		tui_msgbox "Network connectivity" "Network connectivity check: ping github.com succeeded; public key lookup is available." 10 76 || true
+		tui_prompt_public_key_sources
+	else
+		tui_msgbox "Network connectivity" "Network connectivity check: ping github.com failed; skipping root SSH public key lookup." 10 76 || true
+	fi
+}
+
+tui_prompt_root_password() {
+	while :; do
+		if ! tui_passwordbox "Root password" "Enter root user password:"; then
+			tui_abort_wizard
+		fi
+		_tpw1="$TUI_RESULT"
+		if [ -z "$_tpw1" ]; then
+			tui_msgbox "Invalid root password" "Password cannot be empty. Please try again." 10 76 || true
+			continue
+		fi
+		case "$_tpw1" in
+			*:*) tui_msgbox "Invalid root password" "Password cannot contain a colon (:)" 10 76 || true; continue ;;
+		esac
+		if ! tui_passwordbox "Root password" "Confirm root user password:"; then
+			tui_abort_wizard
+		fi
+		_tpw2="$TUI_RESULT"
+		if [ "$_tpw1" != "$_tpw2" ]; then
+			tui_msgbox "Invalid root password" "Passwords do not match. Please try again." 10 76 || true
+			continue
+		fi
+		ROOT_PASSWORD="$_tpw1"
+		return 0
+	done
+}
+
+tui_build_summary() {
+	SUMMARY_TEXT=""
+	if [ "$EXISTING_MODE" = "0" ]; then
+		SUMMARY_TEXT="WARNING: VirtAgentOS will be installed to $DISK. All data on this disk will be erased.
+  Boot: $BOOT / $LAYOUT / GRUB
+  Root partition: ${ROOT_MIB} MiB, $ROOT_FS, mounted at /"
+		if [ "$DATA_REQ" = "1" ]; then
+			SUMMARY_TEXT="$SUMMARY_TEXT
+  Data partition: ${DATA_MIB} MiB, $DATA_FS, mounted at /data"
+		else
+			SUMMARY_TEXT="$SUMMARY_TEXT
+  Data partition: none (/data is on the root partition)"
+		fi
+		if [ "$SWAP_MIB" -gt 0 ]; then
+			SUMMARY_TEXT="$SUMMARY_TEXT
+  swap: ${SWAP_MIB} MiB"
+		fi
+		if [ "$EFI_MIB" -gt 0 ]; then
+			SUMMARY_TEXT="$SUMMARY_TEXT
+  EFI partition: ${EFI_MIB} MiB (vfat), mounted at /boot/efi"
+		fi
+	else
+		SUMMARY_TEXT="WARNING: VirtAgentOS will be installed to existing partitions (selected partitions will be formatted and data erased):
+  Root partition: $EXISTING_ROOT ($ROOT_FS)"
+		if [ -n "$EXISTING_DATA" ]; then
+			SUMMARY_TEXT="$SUMMARY_TEXT
+  Data partition: $EXISTING_DATA ($DATA_FS)"
+		fi
+		if [ -n "$EXISTING_EFI" ]; then
+			SUMMARY_TEXT="$SUMMARY_TEXT
+  EFI partition: $EXISTING_EFI"
+		fi
+		if [ -n "$EXISTING_SWAP" ]; then
+			SUMMARY_TEXT="$SUMMARY_TEXT
+  Swap partition: $EXISTING_SWAP"
+		fi
+	fi
+	if [ -n "$ROOT_PASSWORD" ]; then
+		SUMMARY_TEXT="$SUMMARY_TEXT
+  root password: set"
+	else
+		SUMMARY_TEXT="$SUMMARY_TEXT
+  root password: keep image default"
+	fi
+	if [ "$SSH_KEY_COUNT" -gt 0 ]; then
+		SUMMARY_TEXT="$SUMMARY_TEXT
+  root SSH public keys: ${SSH_KEY_COUNT} key(s) from ${SSH_KEY_SOURCES_DESC}"
+	else
+		SUMMARY_TEXT="$SUMMARY_TEXT
+  root SSH public keys: none"
+	fi
+	if [ "$NET_CONFIGURED" -gt 0 ]; then
+		SUMMARY_TEXT="$SUMMARY_TEXT
+  Primary NIC: ${PRIMARY_NIC:-none}
+  Network configuration:"
+		for _sbf in "$NET_STAGE"/*; do
+			[ -f "$_sbf" ] || continue
+			_sbi="${_sbf##*/}"
+			_sbm="$(cfg_get "$_sbf" mode)"
+			_sba="$(cfg_get "$_sbf" address)"
+			_sbg="$(cfg_get "$_sbf" gateway)"
+			_sbd="$(cfg_get "$_sbf" dns)"
+			_sbmark=""
+			[ "$_sbi" = "$PRIMARY_NIC" ] && _sbmark=" (primary)"
+			case "$_sbm" in
+				dhcp)
+					SUMMARY_TEXT="$SUMMARY_TEXT
+    $_sbi$_sbmark: DHCP (automatic)"
+					;;
+				static)
+					SUMMARY_TEXT="$SUMMARY_TEXT
+    $_sbi$_sbmark: static $_sba${_sbg:+ gateway $_sbg}${_sbd:+ DNS $_sbd}"
+					;;
+				none)
+					SUMMARY_TEXT="$SUMMARY_TEXT
+    $_sbi$_sbmark: not configured"
+					;;
+			esac
+		done
+	else
+		SUMMARY_TEXT="$SUMMARY_TEXT
+  Network configuration: no NIC detected, keeping defaults"
+	fi
+	SUMMARY_TEXT="$SUMMARY_TEXT
+
+Select Install to continue."
+}
+
+tui_confirm_summary() {
+	tui_build_summary
+	if tui_yesno "Installation summary" "$SUMMARY_TEXT" 22 76 "Install" "Cancel" "yes"; then
+		return 0
+	fi
+	return 1
+}
+
 # ---------- argument parsing ----------
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -1180,11 +1953,31 @@ need_cmd dd
 need_cmd basename
 need_cmd sed
 
+# Legacy mode on a pipe (e.g. `echo yes | virtagent-install /dev/vda`) keeps the
+# original confirmation-only flow with safe single-partition defaults.
+QUICK=0
+if [ "$LEGACY" = "1" ] && [ "$YES" = "0" ] && [ ! -t 0 ]; then
+	QUICK=1
+fi
+
+# Interactive wizard uses the Debian-installer style TUI (whiptail/newt).
+TUI_MODE=0
+if [ "$YES" = "0" ] && [ "$QUICK" = "0" ] && [ -t 0 ] && [ -t 1 ]; then
+	if command -v whiptail >/dev/null 2>&1; then
+		TUI_MODE=1
+		tui_init
+	else
+		die "whiptail is required for the interactive TUI installer"
+	fi
+fi
+
 if [ -z "$DISK" ]; then
 	if [ "$YES" = "1" ]; then
 		die "Target disk must be specified via --disk"
 	fi
-	if [ -t 0 ] && command -v lsblk >/dev/null 2>&1; then
+	if [ "$TUI_MODE" = "1" ]; then
+		tui_select_disk
+	elif [ -t 0 ] && command -v lsblk >/dev/null 2>&1; then
 		_disks="$(detect_disks)"
 		if [ -n "$_disks" ]; then
 			echo "Detected disks:" >&2
@@ -1270,7 +2063,9 @@ fi
 
 # ---------- interactive wizard ----------
 if [ "$QUICK" = "0" ] && [ "$YES" = "0" ]; then
-	if [ -t 0 ]; then
+	if [ "$TUI_MODE" = "1" ]; then
+		tui_wizard_partitioning
+	elif [ -t 0 ]; then
 		echo "==============================================" >&2
 		echo "        VirtAgentOS Installation Wizard" >&2
 		echo "==============================================" >&2
@@ -1482,6 +2277,8 @@ if [ -s "$SSH_ARGS_FILE" ]; then
 		[ -n "$_sk_arg" ] || continue
 		fetch_ssh_keys "$_sk_arg" || die "Failed to fetch SSH public keys from source: $_sk_arg"
 	done < "$SSH_ARGS_FILE"
+elif [ "$TUI_MODE" = "1" ]; then
+	tui_network_connectivity_and_keys
 elif [ "$YES" = "0" ] && [ -t 0 ]; then
 	if network_ping_github; then
 		info "Network connectivity check: ping github.com succeeded; public key lookup is available."
@@ -1493,11 +2290,19 @@ fi
 
 # Ask for the installed system root password in interactive mode.
 if [ "$YES" = "0" ] && [ -t 0 ] && [ -z "$ROOT_PASSWORD" ]; then
-	prompt_root_password
+	if [ "$TUI_MODE" = "1" ]; then
+		tui_prompt_root_password
+	else
+		prompt_root_password
+	fi
 fi
 
 # ---------- confirmation ----------
-if [ "$YES" = "0" ]; then
+if [ "$TUI_MODE" = "1" ]; then
+	if ! tui_confirm_summary; then
+		tui_abort_wizard
+	fi
+elif [ "$YES" = "0" ]; then
 	if [ "$EXISTING_MODE" = "0" ]; then
 		info "WARNING: VirtAgentOS will be installed to $DISK. All data on this disk will be erased."
 		info "  Boot: $BOOT / $LAYOUT / GRUB"
@@ -1524,6 +2329,11 @@ if [ "$YES" = "0" ]; then
 		echo "Installation cancelled"
 		exit 0
 	fi
+fi
+
+if [ "$TUI_MODE" = "1" ]; then
+	TUI_ACTIVE=1
+	tui_progress_start
 fi
 
 # ---------- helpers for block devices / cleanup ----------
@@ -1564,6 +2374,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # ---------- partitioning ----------
+tui_progress 5
 if [ "$EXISTING_MODE" = "1" ]; then
 	ROOT_PART="$EXISTING_ROOT"
 	DATA_PART="$EXISTING_DATA"
@@ -1648,6 +2459,7 @@ else
 fi
 
 # ---------- formatting ----------
+tui_progress 20
 info "[2/6] Formatting partitions"
 for _p in "$ROOT_PART" "$DATA_PART" "$EFI_PART" "$SWAP_PART"; do
 	[ -n "$_p" ] || continue
@@ -1699,6 +2511,7 @@ if [ -n "$SWAP_PART" ]; then
 fi
 
 # ---------- mount target filesystems ----------
+tui_progress 35
 info "[3/6] Mounting target partitions"
 mkdir -p "$TARGET_MNT"
 mount "$ROOT_PART" "$TARGET_MNT" >>"$LOG" 2>&1 || die "Failed to mount root partition"
@@ -1716,6 +2529,7 @@ if [ -n "$EFI_PART" ]; then
 fi
 
 # ---------- copy root filesystem ----------
+tui_progress 45
 info "[4/6] Copying system files (excluding runtime directories)..."
 cd /
 tar -cf - \
@@ -1732,6 +2546,7 @@ mkdir -p "$TARGET_MNT/proc" "$TARGET_MNT/sys" "$TARGET_MNT/dev" "$TARGET_MNT/run
 	"$TARGET_MNT/var/lib/virtagentos/tmp" "$TARGET_MNT/var/lib/virtagentos/tap-bridge" \
 	"$TARGET_MNT/var/lib/virtagentos/serial"
 chmod 1777 "$TARGET_MNT/tmp"
+tui_progress 62
 
 # Data directory on root partition (when no separate data partition) must be writable.
 mkdir -p "$TARGET_MNT/data"
@@ -1787,6 +2602,7 @@ fi
 apply_network_config
 
 # ---------- bootloader ----------
+tui_progress 78
 info "[5/6] Installing bootloader"
 
 # Determine kernel/initrd paths inside the installed root.
@@ -1898,30 +2714,64 @@ EOF
 	fi
 
 # ---------- finish ----------
+tui_progress 92
 info "[6/6] Syncing data and finishing installation"
 sync
+tui_progress 100
+tui_progress_stop
 cleanup
 trap - EXIT INT TERM
 
 info "Installation complete."
 if [ -n "$DATA_PART" ]; then
 	info "System partition: $ROOT_PART ($ROOT_FS) -> /, data partition: $DATA_PART ($DATA_FS) -> /data"
+	_finish_parts="System: $ROOT_PART ($ROOT_FS) -> /
+Data: $DATA_PART ($DATA_FS) -> /data"
 else
 	info "System partition: $ROOT_PART ($ROOT_FS) -> / (/data is on the system partition)"
+	_finish_parts="System: $ROOT_PART ($ROOT_FS) -> / (/data on root)"
 fi
 info "Boot mode: $BOOT / $LAYOUT; boot from $DISK."
 [ -n "$PRIMARY_NIC" ] && info "Primary NIC: $PRIMARY_NIC"
 if [ -n "$ROOT_PASSWORD" ]; then
 	info "root password: set"
+	_finish_pw="set"
 else
 	info "root password: keep image default"
+	_finish_pw="keep image default"
 fi
 if [ "$SSH_KEY_COUNT" -gt 0 ]; then
 	info "root SSH authorized keys: ${SSH_KEY_COUNT} key(s) from ${SSH_KEY_SOURCES_DESC}"
 fi
 info "After first boot, open http://<host-IP>:8080; default web admin account: admin / virtagent123."
 
-if [ "$REBOOT" = "1" ]; then
+if [ "$TUI_MODE" = "1" ]; then
+	_finish_msg="Installation complete.
+
+$_finish_parts
+Boot: $BOOT / $LAYOUT (boot from $DISK)
+root password: $_finish_pw
+Web console: http://<host-IP>:8080 (admin / virtagent123)"
+	if [ "$REBOOT" = "1" ]; then
+		_finish_msg="$_finish_msg
+
+The system will reboot into the installed system in 2 seconds.
+Remove the installation media (ISO/USB) if your firmware boots removable media first."
+	else
+		_finish_msg="$_finish_msg
+
+Automatic reboot disabled (--no-reboot); run reboot and boot from $DISK."
+	fi
+	tui_msgbox "Installation complete" "$_finish_msg" 20 76 || true
+	if [ "$REBOOT" = "1" ]; then
+		sync
+		tui_infobox "Rebooting" "Installation complete. Rebooting into the installed system in 2 seconds..." 8 76
+		sleep 2
+		reboot || info "Automatic reboot failed; run reboot manually"
+	else
+		info "Automatic reboot disabled (--no-reboot); run reboot and boot from $DISK."
+	fi
+elif [ "$REBOOT" = "1" ]; then
 	info "Installation complete. Rebooting into the installed system in 2 seconds..."
 	info "Remove the installation media (ISO/USB) if your firmware boots removable media first."
 	sync

@@ -239,6 +239,170 @@ VCMD system events --json | grep 'vm.created' >/dev/null && ok "events list" || 
 VCMD system audit --json | grep 'vm.create' >/dev/null && ok "audit list" || bad "audit list"
 VCMD system health --json | grep 'libvirt' >/dev/null && ok "health json" || bad "health json"
 
+echo "===== 6b. system resource monitor + SQLite ====="
+code=$(curl -s -o /dev/null -w '%{http_code}' "$API/monitor/snapshot")
+[ "$code" = "401" ] && ok "unauth /monitor/snapshot -> 401" || bad "unauth /monitor/snapshot -> $code"
+code=$(curl -s -o "$TMPDIR/monitor-snapshot.json" -w '%{http_code}' -H "$AUTH" "$API/monitor/snapshot")
+if [ "$code" = "200" ]; then
+  if python3 - "$TMPDIR/monitor-snapshot.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+for k in ['cpu', 'memory', 'network', 'disk', 'os', 'hardware', 'software', 'cpuPolicy', 'settings', 'config']:
+    assert k in s, k
+assert s['cpu'].get('logicalCores', 0) >= 1
+assert s['cpu'].get('frequencyMhz', 0) > 0
+assert s['memory'].get('totalBytes', 0) > 0
+assert len(s['disk'].get('filesystems', [])) >= 1
+assert s['settings'].get('sqliteVersion', '').startswith('3.')
+assert s['settings'].get('databasePath', '').endswith('.db')
+assert 'password' not in json.dumps(s['config']).lower()
+assert isinstance(s['cpuPolicy'].get('supported'), bool)
+assert s['config'].get('system', {}).get('monitorIntervalSeconds', 0) >= 1
+PY
+  then ok "monitor snapshot API reports CPU/memory/network/disk/freq/hardware/software/config"; else bad "monitor snapshot content invalid: $(head -c 400 "$TMPDIR/monitor-snapshot.json")"; fi
+else bad "monitor snapshot -> $code"; fi
+code=$(curl -s -o "$TMPDIR/monitor-sample.json" -w '%{http_code}' -X POST -H "$AUTH" "$API/monitor/sample")
+if [ "$code" = "200" ] && python3 - "$TMPDIR/monitor-sample.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+assert s['settings'].get('sampleCount', 0) >= 1
+assert s['settings'].get('databaseSizeBytes', 0) > 0
+PY
+then ok "monitor manual sample API records a new snapshot"; else bad "monitor sample -> $code $(head -c 300 "$TMPDIR/monitor-sample.json")"; fi
+code=$(curl -s -o "$TMPDIR/monitor-history.json" -w '%{http_code}' -H "$AUTH" "$API/monitor/history?window=15m&limit=100")
+if [ "$code" = "200" ] && python3 - "$TMPDIR/monitor-history.json" <<'PY'
+import json, sys
+h = json.load(open(sys.argv[1]))
+assert h.get('window') == '15m' and len(h.get('points', [])) >= 1
+p = h['points'][-1]
+for k in ['time', 'cpuPercent', 'memoryPercent', 'diskPercent', 'netRxRate', 'netTxRate']:
+    assert k in p, k
+PY
+then ok "monitor history API returns SQLite time-series points"; else bad "monitor history -> $code $(head -c 300 "$TMPDIR/monitor-history.json")"; fi
+code=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$API/monitor/history?window=invalid")
+[ "$code" = "400" ] && ok "monitor history rejects invalid window" || bad "monitor history invalid window -> $code"
+code=$(curl -s -o "$TMPDIR/monitor-config.json" -w '%{http_code}' -H "$AUTH" "$API/monitor/config-history?limit=5")
+if [ "$code" = "200" ] && python3 - "$TMPDIR/monitor-config.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+snaps = d.get('snapshots', [])
+assert len(snaps) >= 1
+c = snaps[0]['config']
+assert snaps[0].get('reason')
+assert c.get('system', {}).get('dataDir')
+assert c.get('os', {}).get('prettyName')
+assert 'password' not in json.dumps(c).lower()
+PY
+then ok "monitor config-history API records sanitized configuration snapshots"; else bad "monitor config history -> $code $(head -c 300 "$TMPDIR/monitor-config.json")"; fi
+code=$(curl -s -o "$TMPDIR/monitor-policy.json" -w '%{http_code}' -H "$AUTH" "$API/monitor/cpu-policy")
+if [ "$code" = "200" ] && python3 - "$TMPDIR/monitor-policy.json" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1]))
+assert isinstance(p.get('supported'), bool)
+assert isinstance(p.get('availableGovernors'), list)
+PY
+then ok "monitor CPU policy API reports current governor/capabilities"; else bad "monitor CPU policy -> $code $(head -c 300 "$TMPDIR/monitor-policy.json")"; fi
+code=$(curl -s -o "$TMPDIR/monitor-policy-bad.json" -w '%{http_code}' -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{"governor":"not-a-the-real-policy"}' "$API/monitor/cpu-policy")
+if [ "$code" = "400" ] && grep -q '"error"' "$TMPDIR/monitor-policy-bad.json"; then ok "CPU policy API rejects invalid/unsupported governor"; else bad "CPU policy invalid request -> $code $(head -c 200 "$TMPDIR/monitor-policy-bad.json")"; fi
+MONITOR_DB=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("settings",{}).get("databasePath",""))' "$TMPDIR/monitor-snapshot.json" 2>/dev/null)
+if [ -n "$MONITOR_DB" ] && [ -f "$MONITOR_DB" ] && python3 - "$MONITOR_DB" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)
+tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+for t in ['metric_samples', 'nic_samples', 'disk_samples', 'config_snapshots']:
+    assert t in tables, t
+    assert con.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0] >= 1
+con.close()
+PY
+then ok "SQLite monitor.db contains metric/network/disk/config sample tables"; else bad "SQLite monitor.db missing tables or rows ($MONITOR_DB)"; fi
+code=$(curl -s -o "$TMPDIR/system-info.json" -w '%{http_code}' -H "$AUTH" "$API/system/info")
+if [ "$code" = "200" ] && python3 - "$TMPDIR/system-info.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+st = d.get('settings', {})
+assert 'monitorIntervalSecs' in st and 'monitorRetentionDays' in st and st.get('monitorDatabase', '').endswith('.db')
+PY
+then ok "system info API exposes monitor configuration"; else bad "system info monitor config missing"; fi
+
+echo "===== 6c. scheduled background tasks ====="
+code=$(curl -s -o /dev/null -w '%{http_code}' "$API/schedules")
+[ "$code" = "401" ] && ok "unauth /schedules -> 401" || bad "unauth /schedules -> $code"
+code=$(curl -s -o "$TMPDIR/schedule-bad.json" -w '%{http_code}' -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"bad","script":"echo x","scheduleType":"weekly","timeOfDay":"25:00","weekday":0,"enabled":true}' "$API/schedules")
+[ "$code" = "400" ] && grep -q '"error"' "$TMPDIR/schedule-bad.json" && ok "schedule create rejects invalid schedule/time/weekday" || bad "schedule invalid -> $code $(head -c 200 "$TMPDIR/schedule-bad.json")"
+code=$(curl -s -o "$TMPDIR/schedule-create.json" -w '%{http_code}' -X POST -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"e2e-daily-schedule","description":"e2e","script":"echo scheduled-output:$VIRTAGENT_SCHEDULE_TRIGGER","scheduleType":"daily","timeOfDay":"03:15","timeoutSeconds":10,"enabled":true}' "$API/schedules")
+if [ "$code" = "201" ] && python3 - "$TMPDIR/schedule-create.json" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get('id') and t.get('name') == 'e2e-daily-schedule'
+assert t.get('scheduleType') == 'daily' and t.get('timeOfDay') == '03:15'
+assert t.get('enabled') is True and t.get('nextRunAt')
+PY
+then ok "schedule create daily task returns id/nextRunAt"; else bad "schedule create -> $code $(head -c 300 "$TMPDIR/schedule-create.json")"; fi
+SCHED_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$TMPDIR/schedule-create.json" 2>/dev/null)
+code=$(curl -s -o "$TMPDIR/schedule-list.json" -w '%{http_code}' -H "$AUTH" "$API/schedules")
+if [ "$code" = "200" ] && grep -q "$SCHED_ID" "$TMPDIR/schedule-list.json"; then ok "schedule list includes created task"; else bad "schedule list missing created task -> $code"; fi
+code=$(curl -s -o "$TMPDIR/schedule-update.json" -w '%{http_code}' -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{"name":"e2e-weekly-schedule","description":"updated","script":"echo updated-output:$VIRTAGENT_SCHEDULE_TRIGGER","scheduleType":"weekly","timeOfDay":"18:45","weekday":5,"timeoutSeconds":20,"enabled":false}' "$API/schedules/$SCHED_ID")
+if [ "$code" = "200" ] && python3 - "$TMPDIR/schedule-update.json" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get('name') == 'e2e-weekly-schedule' and t.get('scheduleType') == 'weekly'
+assert t.get('weekday') == 5 and t.get('timeOfDay') == '18:45' and t.get('enabled') is False
+assert not t.get('nextRunAt')
+PY
+then ok "schedule update changes daily task to weekly disabled"; else bad "schedule update -> $code $(head -c 300 "$TMPDIR/schedule-update.json")"; fi
+code=$(curl -s -o "$TMPDIR/schedule-enabled.json" -w '%{http_code}' -X PUT -H "$AUTH" -H 'Content-Type: application/json' -d '{"enabled":true}' "$API/schedules/$SCHED_ID/enabled")
+if [ "$code" = "200" ] && python3 - "$TMPDIR/schedule-enabled.json" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get('enabled') is True and t.get('nextRunAt')
+PY
+then ok "schedule enable/disable endpoint toggles task"; else bad "schedule enable -> $code $(head -c 300 "$TMPDIR/schedule-enabled.json")"; fi
+code=$(curl -s -o "$TMPDIR/schedule-run.json" -w '%{http_code}' -X POST -H "$AUTH" "$API/schedules/$SCHED_ID/run")
+if [ "$code" = "202" ] && python3 - "$TMPDIR/schedule-run.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get('taskId') and d.get('task', {}).get('type') == 'schedule.run'
+PY
+then ok "schedule run-now endpoint returns 202 task"; else bad "schedule run -> $code $(head -c 300 "$TMPDIR/schedule-run.json")"; fi
+SCHED_TASK=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("taskId",""))' "$TMPDIR/schedule-run.json" 2>/dev/null)
+for _i in $(seq 1 60); do
+  curl -s -H "$AUTH" "$API/tasks/$SCHED_TASK" > "$TMPDIR/schedule-task.json"
+  SCHED_TASK_STATE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$TMPDIR/schedule-task.json" 2>/dev/null)
+  if [ "$SCHED_TASK_STATE" = "succeeded" ] || [ "$SCHED_TASK_STATE" = "failed" ] || [ "$SCHED_TASK_STATE" = "cancelled" ]; then break; fi
+  sleep 0.2
+done
+if [ "$SCHED_TASK_STATE" = "succeeded" ] && python3 - "$TMPDIR/schedule-task.json" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get('status') == 'succeeded'
+r = t.get('result') or {}
+assert r.get('status') == 'succeeded' and 'updated-output:manual' in (r.get('output') or '')
+PY
+then ok "scheduled script executes via task manager and captures output"; else bad "scheduled script task state=$SCHED_TASK_STATE $(head -c 400 "$TMPDIR/schedule-task.json")"; fi
+code=$(curl -s -o "$TMPDIR/schedule-runs.json" -w '%{http_code}' -H "$AUTH" "$API/schedules/$SCHED_ID/runs?limit=5")
+if [ "$code" = "200" ] && python3 - "$TMPDIR/schedule-runs.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+runs = d.get('runs') or []
+assert len(runs) >= 1
+r = runs[0]
+assert r.get('status') == 'succeeded' and r.get('trigger') == 'manual' and r.get('exitCode') == 0
+assert 'updated-output:manual' in (r.get('output') or '')
+PY
+then ok "schedule run history persists script output and exit code"; else bad "schedule runs -> $code $(head -c 300 "$TMPDIR/schedule-runs.json")"; fi
+code=$(curl -s -o "$TMPDIR/schedule-after.json" -w '%{http_code}' -H "$AUTH" "$API/schedules/$SCHED_ID")
+if [ "$code" = "200" ] && python3 - "$TMPDIR/schedule-after.json" <<'PY'
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t.get('lastStatus') == 'succeeded' and t.get('runCount', 0) >= 1
+assert t.get('lastExitCode') == 0 and t.get('lastRunAt') and t.get('lastDurationMs', -1) >= 0
+PY
+then ok "schedule metadata updates last status/run count/exit code"; else bad "schedule after run -> $code"; fi
+VCMD task list --json | grep 'schedule.run' >/dev/null && ok "task center lists schedule.run task" || bad "task list missing schedule.run"
+code=$(curl -s -o "$TMPDIR/schedule-delete.json" -w '%{http_code}' -X DELETE -H "$AUTH" "$API/schedules/$SCHED_ID")
+code2=$(curl -s -o /dev/null -w '%{http_code}' -H "$AUTH" "$API/schedules/$SCHED_ID")
+if [ "$code" = "200" ] && [ "$code2" = "404" ] && [ ! -e "/var/lib/virtagentos/schedule-runs/$SCHED_ID.json" ]; then ok "schedule delete removes task and run history"; else bad "schedule delete -> $code get-after=$code2"; fi
+
 echo "===== 7. error handling ====="
 VCMD vm get no-such-vm >/dev/null 2>&1 && bad "get missing vm should fail" || ok "missing vm returns error"
 missing_out=$(VCMD vm start no-such-vm 2>&1 || true)

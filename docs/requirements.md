@@ -7,10 +7,13 @@
 **目标**：能安装到物理机，能创建并运行一台虚拟机，能通过命令行和基础 Web 页面查看状态。
 
 ### 1. 系统与内核
-- 提供可启动 ISO 和面向用户的引导式人工安装流程（安装向导、提示与 `--help` 为全英文）：Live ISO 启动后 tty1 自动进入安装向导（串口 ttyS0 仍可登录），引导用户选择目标磁盘、设置分区与文件系统、配置网络、输入并二次确认 root 密码，确认后安装并在完成后**默认自动重启**进入已安装系统（`--no-reboot` 可关闭自动重启）；已安装系统恢复普通 tty1 登录。同时保留非交互安装参数（`--yes`、`--root-password`/`--root-password-file`、`--primary-nic`、`--no-reboot` 等）。
+- 提供可启动 ISO 和面向用户的引导式人工安装流程（安装向导、提示与 `--help` 为全英文）：Live ISO 启动后 tty1 自动进入 **Debian 安装器风格全屏 TUI** 安装向导（`whiptail`/newt，蓝底白字/红色选中行，串口 ttyS0 仍可登录），安装时显示分辨率尽可能小（`1024x768`，通过内核 `video=1024x768` 与 GRUB `gfxmode=1024x768` 配置）；所有交互步骤（目标磁盘、BIOS/UEFI、MBR/GPT、自动/手动分区、分区大小与文件系统、swap/ESP、主网卡与逐网卡 DHCP/静态网络、连通性检查结果、root SSH 公钥来源/URL、root 密码隐藏输入与二次确认、安装摘要 Install/Cancel 确认、安装进度百分比、完成/重启提示）均通过 TUI 菜单/输入框/确认框/进度条/对话框完成，引导安装并在完成后**默认自动重启**进入已安装系统（`--no-reboot` 可关闭自动重启）；已安装系统恢复普通 tty1 登录。同时保留非交互安装参数与旧管道兼容（`--yes`、`--root-password`/`--root-password-file`、`--primary-nic`、`--no-reboot` 等），其纯文本输出与 `Type yes to continue:` 确认行为保持兼容。
 - ISO 同时支持传统 BIOS（isolinux）与 UEFI（GRUB2 x86_64-efi，El Torito EFI 与 isohybrid GPT/MBR EFI 分区）引导，支持光盘与 USB 启动；可用 OVMF 固件验证。
 - ISO 安装支持自定义分区布局与大小：系统根分区与 `/data` 数据分区可安装到不同分区，UEFI 自动创建 ESP，可选 swap；支持根分区 ext4/xfs/btrfs 与数据分区 ext4/xfs/btrfs/vfat；安装脚本支持交互向导（自动分区或手动管理磁盘/复用已有分区）与非交互参数，并支持复用磁盘管理工具预先分好的分区；安装时设置 root 用户密码并持久写入目标系统。
 - ISO 安装向导网络配置完成后检查到 `github.com` 的连通性（`ping` 成功）；ping 通后可触发 root SSH 公钥查询：支持 GitHub、GitLab、Gitee、Codeberg 等同类公钥服务（`https://<host>/<username>.keys`）及自定义 URL，校验公钥格式并去重后写入已安装系统的 `/root/.ssh/authorized_keys`；非交互安装通过 `--ssh-key-source` 提供同类来源。
+- 系统资源监控：Web 提供实时资源监控页面，显示 CPU 使用率/每核心/主频/负载/调频策略、内存/Swap、各网卡实时速率与累计流量、磁盘/文件系统占用率、温度传感器、CPU/内存/OS/内核/QEMU/libvirt/SQLite 等硬件软件状态与服务健康状态；支持在 Web 设置 CPU 调度策略（`scaling_governor`，写入所有 CPU 并在不支持 cpufreq 的环境给出明确提示）。
+- SQLite 数据记录：集成纯 Go SQLite（`modernc.org/sqlite`，静态编译无需额外系统库），后台按可配置间隔采样并写入 `<dataDir>/monitor.db` 的 `metric_samples`、`nic_samples`、`disk_samples`、`config_snapshots` 表；配置/硬件/软件/CPU 策略等配置信息在启动、变化或策略修改时记录为脱敏配置快照；Web 展示历史趋势图与配置快照，支持立即采样，按保留天数自动清理；配置项包括 `VIRTAGENT_MONITOR_ENABLED`、`VIRTAGENT_MONITOR_INTERVAL`、`VIRTAGENT_MONITOR_RETENTION_DAYS`、`VIRTAGENT_MONITOR_DB`。
+- 后台定时任务管理：Web 支持创建、修改、删除、启用/停用、立即执行并查看日志；支持用户输入 Shell 脚本，按“每天 HH:MM”或“每周星期几 HH:MM”调度，后台调度器自动触发；脚本超时可配置（默认 300s），任务与运行记录持久化、写审计与事件，并在任务中心生成 `schedule.run` 任务记录。
 - ISO 内置常用磁盘管理与文件系统工具（`parted`、`sfdisk`、`fdisk`、`gdisk`/`sgdisk`、`lsblk`、`blkid`、`wipefs`、`mkfs.ext4`、`mkfs.xfs`、`mkfs.btrfs`、`mkfs.vfat` 等），安装后通过 fstab 使用 UUID 持久挂载根分区、`/data` 与 EFI 分区。
 - 安装过程支持多网卡网络配置：检测所有物理以太网卡，交互模式下先选择主网卡再逐网卡询问使用 DHCP 自动获取 IP、设置静态 IPv4/CIDR（可选网关与 DNS）或不配置，非交互模式支持 `--net <网卡>:dhcp` / `--net <网卡>:static,<IP/CIDR>[,<网关>[,<DNS>]]` / `--net <网卡>:none` 与 `--primary-nic <网卡>`，未指定网卡默认 DHCP；配置持久写入目标系统（NetworkManager 每网卡 `.nmconnection` 文件，主网卡记录与优先路由 metric）。
 - 标准版与 WiFi 版均集成 NetworkManager 网络管理工具包（`NetworkManager` 守护进程、`nmcli`、`nmtui`），替代 systemd-networkd 并保留 systemd-resolved DNS。
@@ -26,6 +29,8 @@
 
 ### 2. 虚拟机基础管理
 - 支持创建虚拟机，配置名称、CPU、内存、磁盘、网络和显示设备。
+- **P0/P1 扩展参数**：支持创建后编辑配置（`PUT/PATCH /vms/{id}`，Web 编辑表单/CLI `vm update`），运行中支持内存 balloon 热调整与磁盘扩容；支持 BIOS/UEFI（OVMF pflash + 每 VM NVRAM）；支持 cloud-init NoCloud `CIDATA` seed ISO（主机名、用户、密码、SSH 公钥）；支持多磁盘（qcow2/raw、virtio/scsi/sata/ide/usb、cache/io/discard/readonly、每盘基础镜像）；支持多网卡（virtio/e1000/e1000e/vmxnet3/rtl8139、自定义 MAC）；支持显式引导顺序与 bootmenu；支持离线内部快照创建/恢复/删除（qcow2 磁盘 + UEFI NVRAM）；支持 CPU 模式/型号/拓扑；支持最大内存与 virtio balloon；支持 VNC 监听/固定端口/后端密码、显卡型号/显存/显示器数量；支持自动启动；支持 USB 控制器、USB tablet 与 USB vendor:product 透传；支持 PCIe 直通编辑与云主机多网卡/多磁盘。
+- **离线克隆虚拟机**：支持将运行中的源虚拟机先自动停止（ACPI 关机，超时强制停止），用 `qemu-img convert` 克隆全部磁盘为独立副本并生成新 UUID/MAC/tap/串口日志/cloud-init seed/NVRAM，克隆目标初始为停止状态；克隆完成（含失败/取消）后自动重新启动原本运行的源虚拟机，原本停止的源虚拟机保持停止；支持 API、CLI 与 Web 克隆入口。
 - 支持 Web 创建虚拟机时选择 ISO 镜像并首次从 ISO 启动：首次启动优先光驱引导，启动后自动切换为磁盘优先（ISO 保持挂载，可手动弹出），并支持后续删除 ISO/弹出介质。
 - 支持启动、停止、强制停止、重启和删除。
 - 支持查询虚拟机状态、配置和基础资源占用。

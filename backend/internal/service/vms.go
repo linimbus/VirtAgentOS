@@ -52,6 +52,7 @@ func (s *VMService) load() {
 		if json.Unmarshal(b, &vm) == nil && vm.ID != "" {
 			vm.VNCShare.Auth = normalizeVNCAuth(vm.VNCShare.Auth)
 			vm.VNCShare.PasswordSet = s.vncSharePasswordSet(vm.ID)
+			s.normalizeVMConfig(&vm)
 			cp := vm
 			s.vms[vm.ID] = &cp
 		}
@@ -156,7 +157,16 @@ func (s *VMService) ReferencesToImage(imageID string) []model.ImageRef {
 	defer s.mu.Unlock()
 	refs := []model.ImageRef{}
 	for _, vm := range s.vms {
-		if vm.ImageID == imageID {
+		used := vm.ImageID == imageID
+		if !used {
+			for _, d := range vm.Disks {
+				if d.ImageID == imageID {
+					used = true
+					break
+				}
+			}
+		}
+		if used {
 			refs = append(refs, model.ImageRef{VMID: vm.ID, VMName: vm.Name, State: vm.State})
 		}
 	}
@@ -191,45 +201,6 @@ func (s *VMService) qemuCreateDisk(diskPath, sizeGiB string, backing string) err
 	return nil
 }
 
-func (s *VMService) normalizeCreateRequest(req *model.CreateVMRequest) error {
-	req.Name = strings.TrimSpace(req.Name)
-	if !util.ValidVMName(req.Name) {
-		return errors.New("虚拟机名称不合法：需以字母或数字开头，仅包含字母、数字、下划线、点或短横线，最长 63 个字符")
-	}
-	if req.VCPUs == 0 {
-		req.VCPUs = 1
-	}
-	if req.MemoryMiB == 0 {
-		req.MemoryMiB = 512
-	}
-	if req.VCPUs < 1 || req.VCPUs > s.app.Cfg.MaxVCPUs {
-		return fmt.Errorf("vCPU 数量必须在 1 到 %d 之间", s.app.Cfg.MaxVCPUs)
-	}
-	if req.MemoryMiB < 128 || req.MemoryMiB > s.app.Cfg.MaxMemoryMiB {
-		return fmt.Errorf("内存大小必须在 128 到 %d MiB 之间", s.app.Cfg.MaxMemoryMiB)
-	}
-	if req.Network == "" {
-		req.Network = s.app.Cfg.Bridge
-	}
-	if !s.app.Net.IsValidNetwork(req.Network) {
-		return fmt.Errorf("网络 %q 不存在或非法，可用网桥: %s", req.Network, s.bridgeNames())
-	}
-	if req.DiskSizeGiB == 0 {
-		req.DiskSizeGiB = s.app.Cfg.DefaultDiskSizeGiB
-	}
-	if req.DiskSizeGiB < 1 || req.DiskSizeGiB > s.app.Cfg.MaxDiskSizeGiB {
-		return fmt.Errorf("磁盘容量必须在 1 到 %d GiB 之间", s.app.Cfg.MaxDiskSizeGiB)
-	}
-	if len(req.PCIDevices) > 0 {
-		normalized, err := s.app.PCI.Validate(req.PCIDevices)
-		if err != nil {
-			return err
-		}
-		req.PCIDevices = normalized
-	}
-	return nil
-}
-
 func (s *VMService) bridgeNames() string {
 	names := []string{}
 	for _, br := range s.app.Net.ManagedBridges() {
@@ -238,30 +209,142 @@ func (s *VMService) bridgeNames() string {
 	return strings.Join(names, ", ")
 }
 
-// Create provisions a qcow2 disk, defines the libvirt domain and persists metadata.
+// Create provisions disks, defines the libvirt domain and persists metadata.
 func (s *VMService) Create(ctx context.Context, req model.CreateVMRequest, h *TaskHandle) (*model.VM, error) {
-	if err := s.normalizeCreateRequest(&req); err != nil {
+	req.Name = strings.TrimSpace(req.Name)
+	if !util.ValidVMName(req.Name) {
+		return nil, errors.New("虚拟机名称不合法：需以字母或数字开头，仅包含字母、数字、下划线、点或短横线，最长 63 个字符")
+	}
+	if req.VCPUs == 0 && req.CPUSockets > 0 && req.CPUCores > 0 && req.CPUThreads > 0 {
+		req.VCPUs = req.CPUSockets * req.CPUCores * req.CPUThreads
+	}
+	if req.VCPUs == 0 {
+		req.VCPUs = 1
+	}
+	if req.MemoryMiB == 0 {
+		req.MemoryMiB = 512
+	}
+	if req.MaxMemoryMiB == 0 {
+		req.MaxMemoryMiB = req.MemoryMiB
+	}
+	if req.VCPUs < 1 || req.VCPUs > s.app.Cfg.MaxVCPUs {
+		return nil, fmt.Errorf("vCPU 数量必须在 1 到 %d 之间", s.app.Cfg.MaxVCPUs)
+	}
+	if req.MemoryMiB < 128 || req.MemoryMiB > s.app.Cfg.MaxMemoryMiB {
+		return nil, fmt.Errorf("内存大小必须在 128 到 %d MiB 之间", s.app.Cfg.MaxMemoryMiB)
+	}
+	if req.MaxMemoryMiB < req.MemoryMiB {
+		return nil, fmt.Errorf("最大内存不能小于当前内存")
+	}
+	if req.MaxMemoryMiB > s.app.Cfg.MaxMemoryMiB {
+		return nil, fmt.Errorf("最大内存不能超过 %d MiB", s.app.Cfg.MaxMemoryMiB)
+	}
+	cpuMode, cpuModel, err := validateCPUConfig(req.CPUMode, req.CPUModel, req.CPUSockets, req.CPUCores, req.CPUThreads, req.VCPUs)
+	if err != nil {
 		return nil, err
 	}
-	var img *model.Image
-	if req.ImageID != "" {
-		var err error
-		img, err = s.app.Images.Resolve(req.ImageID)
+	firmware := strings.ToLower(strings.TrimSpace(req.Firmware))
+	if firmware == "" {
+		firmware = "bios"
+	}
+	if !validFirmware(firmware) {
+		return nil, fmt.Errorf("不支持的固件类型 %q（可选 bios/uefi）", firmware)
+	}
+	if firmware == "uefi" {
+		if _, _, err := s.ovmfPaths(); err != nil {
+			return nil, err
+		}
+	}
+	bootOrder, err := validateBootOrder(req.BootOrder)
+	if err != nil {
+		return nil, err
+	}
+	vncListen, err := validateVNCListen(req.VNCListen)
+	if err != nil {
+		return nil, err
+	}
+	if vncListen == "" {
+		vncListen = s.app.Cfg.VNCListen
+	}
+	if err := validateVNCStaticPort(req.VNCStaticPort); err != nil {
+		return nil, err
+	}
+	if req.VNCPassword != "" {
+		if err := validateVNCPassword(req.VNCPassword); err != nil {
+			return nil, err
+		}
+	}
+	videoModel, videoMem, videoHeads, err := validateVideoConfig(req.VideoModel, req.VideoMemoryKB, req.VideoHeads)
+	if err != nil {
+		return nil, err
+	}
+	usbDevices, err := normalizeUSBDevices(req.USBDevices)
+	if err != nil {
+		return nil, err
+	}
+	var ciReq *model.CloudInitConfig
+	if req.CloudInit != nil {
+		ciReq, err = normalizeCloudInitConfig(req.CloudInit, req.Name)
 		if err != nil {
 			return nil, err
 		}
-		requiredGiB := int((img.VirtualSizeBytes + (1 << 30) - 1) / (1 << 30))
-		if req.DiskSizeGiB < requiredGiB {
-			return nil, fmt.Errorf("磁盘容量 %d GiB 小于基础镜像虚拟容量 %d GiB", req.DiskSizeGiB, requiredGiB)
+	}
+	if req.Network == "" {
+		req.Network = s.app.Cfg.Bridge
+	}
+	if len(req.PCIDevices) > 0 {
+		normalized, err := s.app.PCI.Validate(req.PCIDevices)
+		if err != nil {
+			return nil, err
 		}
+		req.PCIDevices = normalized
 	}
 	isoPath := ""
 	if strings.TrimSpace(req.ISOPath) != "" {
-		var err error
 		isoPath, err = s.app.Files.ResolveISO(req.ISOPath)
 		if err != nil {
 			return nil, fmt.Errorf("ISO 镜像无效: %w", err)
 		}
+	}
+
+	// Disks: legacy single-disk fields are mapped into Disks when the advanced
+	// list is omitted.
+	disks := append([]model.VMDisk(nil), req.Disks...)
+	if len(disks) == 0 {
+		size := req.DiskSizeGiB
+		if size == 0 {
+			size = s.app.Cfg.DefaultDiskSizeGiB
+		}
+		disks = []model.VMDisk{{
+			SizeGiB: size, Format: "qcow2", Bus: "virtio", Discard: "ignore", ImageID: req.ImageID,
+		}}
+	}
+	if len(disks) > 16 {
+		return nil, fmt.Errorf("最多支持 16 块磁盘")
+	}
+	diskImages := make([]*model.Image, len(disks))
+	for i := range disks {
+		if strings.TrimSpace(disks[i].ImageID) != "" {
+			disks[i].ImageID = strings.TrimSpace(disks[i].ImageID)
+		}
+		if err := s.validateDiskSpec(&disks[i], i); err != nil {
+			return nil, err
+		}
+		img, err := s.resolveDiskImage(&disks[i], i)
+		if err != nil {
+			return nil, err
+		}
+		diskImages[i] = img
+		if img != nil {
+			disks[i].ImageID = img.ID
+		}
+	}
+
+	id := util.NewUUID()
+	// NICs + uniqueness checks (name, PCI, static VNC port, MAC).
+	nics := append([]model.VMNIC(nil), req.NICs...)
+	if len(nics) == 0 {
+		nics = []model.VMNIC{{Network: req.Network, Model: "virtio"}}
 	}
 	s.mu.Lock()
 	for _, existing := range s.vms {
@@ -278,73 +361,156 @@ func (s *VMService) Create(ctx context.Context, req model.CreateVMRequest, h *Ta
 			}
 		}
 	}
+	if owner := s.staticPortInUseLocked(req.VNCStaticPort, id); owner != "" && req.VNCStaticPort != 0 {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("VNC 端口 %d 已被虚拟机 %q 使用", req.VNCStaticPort, owner)
+	}
+	nics, err = s.validateNICsForRequest(nics, id, nil)
 	s.mu.Unlock()
-
-	id := util.NewUUID()
-	tap := tapNameForID(id)
-	diskPath := filepath.Join(s.app.Cfg.DiskDir(), id+".qcow2")
-	serialLog := filepath.Join(s.app.Cfg.SerialDir(), id+".log")
-	mac := util.RandomVMMAC()
-
-	cleanup := func() {
-		_ = os.Remove(diskPath)
-		_ = os.Remove(serialLog)
-		s.app.Net.RemoveTapMapping(tap)
+	if err != nil {
+		return nil, err
 	}
 
-	h.Update(15, "创建虚拟磁盘 "+diskPath)
-	if err := s.qemuCreateDisk(diskPath, fmt.Sprintf("%d", req.DiskSizeGiB), func() string {
-		if img != nil {
-			return img.Path
+	serialLog := filepath.Join(s.app.Cfg.SerialDir(), id+".log")
+	var cleanupFiles []string
+	var cleanupTaps []string
+	var cleanupSecrets []string
+	var cleanupNVRAM bool
+	cleanup := func() {
+		for _, f := range cleanupFiles {
+			_ = os.Remove(f)
 		}
-		return ""
-	}()); err != nil {
-		cleanup()
-		return nil, err
+		for _, t := range cleanupTaps {
+			s.app.Net.RemoveTapMapping(t)
+		}
+		for _, f := range cleanupSecrets {
+			_ = os.Remove(f)
+		}
+		if cleanupNVRAM {
+			_ = os.Remove(s.nvramPath(id))
+		}
+		_ = os.RemoveAll(s.cloudInitDir(id))
+	}
+
+	// Create disks.
+	for i := range disks {
+		path := s.allocateDiskPath(id, i, disks[i].Format)
+		backing := ""
+		if diskImages[i] != nil {
+			backing = diskImages[i].Path
+		}
+		h.Update(10+i*2, "创建虚拟磁盘 "+path)
+		if err := s.qemuCreateDiskFmt(path, disks[i].SizeGiB, disks[i].Format, backing); err != nil {
+			cleanup()
+			return nil, err
+		}
+		cleanupFiles = append(cleanupFiles, path)
+		disks[i].Path = path
+	}
+	targets := vmhost.DiskTargetDevs(disks)
+	for i := range disks {
+		disks[i].TargetDev = targets[i]
 	}
 	if f, err := os.OpenFile(serialLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
 		_ = f.Close()
 	}
-	if err := s.app.Net.WriteTapMapping(tap, req.Network); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("写入 tap 网桥映射失败: %w", err)
+	cleanupFiles = append(cleanupFiles, serialLog)
+
+	// Prepare tap mappings for all NICs.
+	for _, n := range nics {
+		if err := s.app.Net.WriteTapMapping(n.TapName, n.Network); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("写入 tap 网桥映射失败: %w", err)
+		}
+		cleanupTaps = append(cleanupTaps, n.TapName)
 	}
 
-	h.Update(55, "生成 libvirt 域配置并定义虚拟机")
 	now := time.Now()
-	imageID := ""
-	if img != nil {
-		imageID = img.ID
-	}
 	vm := &model.VM{
-		ID:           id,
-		Name:         req.Name,
-		Description:  req.Description,
-		VCPUs:        req.VCPUs,
-		MemoryMiB:    req.MemoryMiB,
-		DiskPath:     diskPath,
-		DiskSizeGiB:  req.DiskSizeGiB,
-		ImageID:      imageID,
-		ISOPath:      isoPath,
-		ISOFirstBoot: isoPath != "",
-		PCIDevices:   append([]string(nil), req.PCIDevices...),
-		Network:      req.Network,
-		MAC:          mac,
-		TapName:      tap,
-		VNCListen:    s.app.Cfg.VNCListen,
-		VNCShare:     model.VNCShareConfig{Auth: model.VNCShareAuthNone},
-		State:        model.StateStopped,
-		SerialLog:    serialLog,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:            id,
+		Name:          req.Name,
+		Description:   req.Description,
+		VCPUs:         req.VCPUs,
+		MemoryMiB:     req.MemoryMiB,
+		MaxMemoryMiB:  req.MaxMemoryMiB,
+		ISOPath:       isoPath,
+		ISOFirstBoot:  isoPath != "",
+		PCIDevices:    append([]string(nil), req.PCIDevices...),
+		VNCListen:     vncListen,
+		VNCShare:      model.VNCShareConfig{Auth: model.VNCShareAuthNone},
+		State:         model.StateStopped,
+		SerialLog:     serialLog,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Disks:         disks,
+		NICs:          nics,
+		Firmware:      firmware,
+		CPUModel:      cpuModel,
+		CPUMode:       cpuMode,
+		CPUSockets:    req.CPUSockets,
+		CPUCores:      req.CPUCores,
+		CPUThreads:    req.CPUThreads,
+		BootOrder:     bootOrder,
+		BootMenu:      req.BootMenu,
+		AutoStart:     req.AutoStart,
+		VNCStaticPort: req.VNCStaticPort,
+		VideoModel:    videoModel,
+		VideoMemoryKB: videoMem,
+		VideoHeads:    videoHeads,
+		USBEnabled:    req.USBEnabled,
+		InputTablet:   req.InputTablet,
+		USBDevices:    usbDevices,
 	}
+	if req.VNCPassword != "" {
+		if err := writeSecret(s.vncBackendSecretPath(id), req.VNCPassword); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("保存 VNC 密码失败: %w", err)
+		}
+		cleanupSecrets = append(cleanupSecrets, s.vncBackendSecretPath(id))
+		vm.VNCPasswordSet = true
+	}
+	if ciReq != nil {
+		vm.CloudInit = &model.VMCloudInit{
+			Enabled: ciReq.Enabled, Hostname: ciReq.Hostname, Username: ciReq.Username,
+			SSHKeys: ciReq.SSHKeys, PasswordSet: ciReq.Password != "",
+		}
+		if ciReq.Password != "" {
+			if err := writeSecret(s.cloudInitSecretPath(id), ciReq.Password); err != nil {
+				cleanup()
+				return nil, fmt.Errorf("保存 cloud-init 密码失败: %w", err)
+			}
+			cleanupSecrets = append(cleanupSecrets, s.cloudInitSecretPath(id))
+		}
+		if ciReq.Enabled {
+			if err := s.generateCloudInitSeed(vm, ciReq.Password); err != nil {
+				cleanup()
+				return nil, err
+			}
+		}
+	}
+	if firmware == "uefi" {
+		_, vars, err := s.ovmfPaths()
+		if err != nil {
+			cleanup()
+			return nil, err
+		}
+		if _, err := s.ensureNVRAM(id, vars); err != nil {
+			cleanup()
+			return nil, err
+		}
+		cleanupNVRAM = true
+	}
+	s.normalizeVMConfig(vm)
+	h.Update(55, "生成 libvirt 域配置并定义虚拟机")
+	// Hold the lock across define + metadata save to avoid duplicate names.
+	s.mu.Lock()
 	if err := s.app.LV.Define(vmhost.BuildDomainXML(s.domainSpecFor(vm, vm.ISOFirstBoot))); err != nil {
+		s.mu.Unlock()
 		cleanup()
 		return nil, fmt.Errorf("定义 libvirt 虚拟机失败: %w", err)
 	}
-	s.mu.Lock()
 	s.vms[id] = vm
-	err := s.saveLocked(vm)
+	err = s.saveLocked(vm)
 	cp := s.cloneLocked(vm)
 	s.mu.Unlock()
 	if err != nil {
@@ -352,32 +518,9 @@ func (s *VMService) Create(ctx context.Context, req model.CreateVMRequest, h *Ta
 		cleanup()
 		return nil, fmt.Errorf("保存虚拟机配置失败: %w", err)
 	}
-	s.app.Events.Add("vm.created", "info", "vm", vm.ID, "创建虚拟机 "+vm.Name, fmt.Sprintf("vcpus=%d memory=%dMiB disk=%dGiB network=%s iso=%s pci=%s", vm.VCPUs, vm.MemoryMiB, vm.DiskSizeGiB, vm.Network, vm.ISOPath, strings.Join(vm.PCIDevices, ",")))
+	s.app.Events.Add("vm.created", "info", "vm", vm.ID, "创建虚拟机 "+vm.Name, fmt.Sprintf("vcpus=%d memory=%d/%dMiB disks=%d(%dGiB) nics=%d firmware=%s iso=%s pci=%s", vm.VCPUs, vm.MemoryMiB, vm.MaxMemoryMiB, len(vm.Disks), vm.DiskSizeGiB, len(vm.NICs), vm.Firmware, vm.ISOPath, strings.Join(vm.PCIDevices, ",")))
 	h.Update(95, "虚拟机已创建: "+vm.Name)
 	return cp, nil
-}
-
-// domainSpecFor builds the persistent libvirt XML spec from the VM metadata.
-// bootISO controls whether the optical drive is tried before the hard disk.
-func (s *VMService) domainSpecFor(vm *model.VM, bootISO bool) vmhost.DomainSpec {
-	return vmhost.DomainSpec{
-		Name:           vm.Name,
-		UUID:           vm.ID,
-		VCPUs:          vm.VCPUs,
-		MemoryMiB:      vm.MemoryMiB,
-		DiskPath:       vm.DiskPath,
-		TapName:        vm.TapName,
-		MAC:            vm.MAC,
-		Bridge:         vm.Network,
-		SerialLog:      vm.SerialLog,
-		ScriptPath:     filepath.Join(s.app.Cfg.ScriptsDir, "qemu-ifup"),
-		DownScriptPath: filepath.Join(s.app.Cfg.ScriptsDir, "qemu-ifdown"),
-		Accel:          s.app.accel(),
-		VNCListen:      s.app.Cfg.VNCListen,
-		ISOPath:        vm.ISOPath,
-		BootISO:        bootISO && vm.ISOPath != "",
-		PCIDevices:     append([]string(nil), vm.PCIDevices...),
-	}
 }
 
 func (s *VMService) touch(vm *model.VM) {
@@ -401,8 +544,15 @@ func (s *VMService) Start(idOrName string) (*model.VM, error) {
 		return s.cloneLocked(vm), fmt.Errorf("虚拟机 %s 已在运行", vm.Name)
 	}
 	// Re-ensure tap mapping and bridge before boot in case files were cleaned.
-	if err := s.app.Net.WriteTapMapping(vm.TapName, vm.Network); err != nil {
-		return nil, fmt.Errorf("准备虚拟网卡失败: %w", err)
+	if len(vm.NICs) == 0 {
+		if err := s.app.Net.WriteTapMapping(vm.TapName, vm.Network); err != nil {
+			return nil, fmt.Errorf("准备虚拟网卡失败: %w", err)
+		}
+	}
+	for _, nic := range vm.NICs {
+		if err := s.app.Net.WriteTapMapping(nic.TapName, nic.Network); err != nil {
+			return nil, fmt.Errorf("准备虚拟网卡失败: %w", err)
+		}
 	}
 	if err := s.app.LV.Start(vm.Name); err != nil {
 		vm.LastError = "启动失败: " + err.Error()
@@ -576,17 +726,37 @@ func (s *VMService) Delete(idOrName string) error {
 				return fmt.Errorf("删除前强制停止虚拟机失败: %w", derr)
 			}
 		}
+		_ = s.app.LV.DeleteAllSnapshots(vm.Name)
 		if uerr := s.app.LV.Undefine(vm.Name); uerr != nil {
 			return fmt.Errorf("取消 libvirt 域定义失败: %w", uerr)
 		}
 	}
-	_ = os.Remove(vm.DiskPath)
+	if len(vm.Disks) == 0 {
+		_ = os.Remove(vm.DiskPath)
+	}
+	for _, d := range vm.Disks {
+		_ = os.Remove(d.Path)
+	}
 	_ = os.Remove(vm.SerialLog)
 	_ = os.Remove(s.app.Cfg.VNCSecretFile(vm.ID))
+	_ = os.Remove(s.vncBackendSecretPath(vm.ID))
+	_ = os.Remove(s.cloudInitSecretPath(vm.ID))
+	_ = os.RemoveAll(s.cloudInitDir(vm.ID))
+	_ = os.Remove(s.nvramPath(vm.ID))
+	if matches, gerr := filepath.Glob(s.nvramPath(vm.ID) + ".*.snap"); gerr == nil {
+		for _, m := range matches {
+			_ = os.Remove(m)
+		}
+	}
 	if s.app.VNCShare != nil {
 		s.app.VNCShare.Remove(vm.ID)
 	}
-	s.app.Net.RemoveTapMapping(vm.TapName)
+	if len(vm.NICs) == 0 {
+		s.app.Net.RemoveTapMapping(vm.TapName)
+	}
+	for _, n := range vm.NICs {
+		s.app.Net.RemoveTapMapping(n.TapName)
+	}
 	delete(s.vms, vm.ID)
 	_ = os.Remove(filepath.Join(s.app.Cfg.VMDir(), vm.ID+".json"))
 	s.app.Events.Add("vm.deleted", "warning", "vm", vm.ID, "删除虚拟机 "+vm.Name, "")
@@ -595,21 +765,27 @@ func (s *VMService) Delete(idOrName string) error {
 
 // SyncStates reconciles persisted VM state with libvirt and emits lifecycle events.
 func (s *VMService) SyncStates() {
+	type syncItem struct {
+		vm    *model.VM
+		state string
+	}
 	s.mu.Lock()
-	list := make([]*model.VM, 0, len(s.vms))
+	list := make([]syncItem, 0, len(s.vms))
 	for _, vm := range s.vms {
-		list = append(list, vm)
+		list = append(list, syncItem{vm: vm, state: vm.State})
 	}
 	s.mu.Unlock()
-	for _, vm := range list {
+	for _, item := range list {
+		vm := item.vm
 		info, err := s.app.LV.Info(vm.Name)
 		if err != nil {
 			if vmhost.NotFound(err) {
 				s.mu.Lock()
-				if cur, ok := s.vms[vm.ID]; ok {
+				if cur, ok := s.vms[vm.ID]; ok && cur.State == item.state {
 					if cur.State != model.StateUnknown && cur.State != model.StateStopped {
 						cur.LastError = "libvirt 中未找到对应域定义"
 						cur.State = model.StateUnknown
+						cur.UpdatedAt = time.Now()
 						s.touch(cur)
 					}
 				}
@@ -619,7 +795,9 @@ func (s *VMService) SyncStates() {
 		}
 		s.mu.Lock()
 		cur, ok := s.vms[vm.ID]
-		if !ok {
+		if !ok || cur.State != item.state {
+			// A lifecycle/API operation changed the state after libvirt was
+			// sampled; discard the stale observation instead of overwriting it.
 			s.mu.Unlock()
 			continue
 		}

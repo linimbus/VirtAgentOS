@@ -156,6 +156,17 @@ def verify_mode(image, mode, ck, version, persistence=False, expect_wifi=False):
         health = vm.run("curl -s http://127.0.0.1:8080/api/v1/health")
         ck.check('"product":"VirtAgentOS"' in health and '"status":"ok"' in health,
                  "%s: virtagentd health API ok" % mode, health)
+        mon = vm.run(
+            "curl -s -c /tmp/va-mon.cookie -X POST http://127.0.0.1:8080/api/v1/auth/login -H 'Content-Type: application/json' -d '{\"username\":\"admin\",\"password\":\"virtagent123\"}' >/dev/null; "
+            "curl -s -b /tmp/va-mon.cookie http://127.0.0.1:8080/api/v1/monitor/snapshot > /tmp/va-mon.json; "
+            "jq -e '.cpu.logicalCores >= 1 and .cpu.frequencyMhz > 0 and .memory.totalBytes > 0 and (.disk.filesystems|length) >= 1 and (.settings.sqliteVersion|startswith(\"3.\")) and (.config.system.monitorIntervalSeconds >= 1)' /tmp/va-mon.json >/dev/null && echo MONITOR_OK; "
+            "test -f /var/lib/virtagentos/monitor.db && echo DB_OK; "
+            "curl -s -b /tmp/va-mon.cookie -X POST http://127.0.0.1:8080/api/v1/monitor/sample >/dev/null; "
+            "curl -s -b /tmp/va-mon.cookie 'http://127.0.0.1:8080/api/v1/monitor/history?window=15m' | jq -e '(.points|length) >= 1' >/dev/null && echo HIST_OK; "
+            "rm -f /tmp/va-mon.cookie /tmp/va-mon.json",
+            60)
+        ck.check("MONITOR_OK" in mon and "DB_OK" in mon and "HIST_OK" in mon,
+                 "%s: system monitor API + SQLite history work on persistent disk" % mode, mon)
         upd = vm.run("apt-get update 2>&1 | tail -3", 150)
         ck.check("Reading package lists" in upd and "Failed to fetch" not in upd,
                  "%s: apt-get update succeeds" % mode, upd)
@@ -211,7 +222,7 @@ def verify_mode(image, mode, ck, version, persistence=False, expect_wifi=False):
         ck.check(False, "%s: exception %s" % (mode, str(e).splitlines()[0]))
     finally:
         if vm:
-            vm.close()
+            vm.close(graceful=True)
 
 
 def main():

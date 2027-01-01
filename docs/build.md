@@ -40,22 +40,22 @@ bash scripts/debian-build-disk.sh --wifi --size-mb 3072
 # 产物：artifacts/debian-wifi/virtagentos-debian-0.1.0-amd64-wifi.qcow2
 ```
 
-`scripts/debian-build.sh` 步骤：构建静态 Go 二进制（`virtagentd`/`virtagent`/`virtagent-fetch`）→ 打包 `.deb`（含 systemd unit、配置、安装器 `/usr/sbin/virtagent-install`、更新脚本）→ 生成对应变体的 APT 仓库 → `mmdebstrap` 构建 Debian 13 Trixie rootfs（标准版使用 `debian/packages.txt`，含 `network-manager`；WiFi 版通过 `--wifi` 额外合并 `debian/packages-wifi.txt`，加入主流 WiFi 固件 `firmware-iwlwifi`/`firmware-atheros`/`firmware-realtek`/`firmware-brcm80211`/`firmware-mediatek`/`firmware-misc-nonfree`/`firmware-libertas`/`firmware-ti-connectivity`/`firmware-zd1211`/`atmel-firmware` 与 `wireless-regdb`/`wpasupplicant`/`iw`/`rfkill`）→ chroot 定制（含安全裁剪，`/etc/dpkg/dpkg.cfg.d/99-virtagentos-trim` 持久 `path-exclude` 文档/man/locale/未使用 QEMU 与 GRUB 非运行时文件；NetworkManager 配置并屏蔽 systemd-networkd；Live ISO tty1 自动安装向导服务与 `getty@tty1` 的 `boot=live` 条件 drop-in）并生成 squashfs + BIOS/UEFI 双引导 hybrid ISO。UEFI ESP GPT 修正在 `debian/patch-gpt-esp.py`。两版构建目录分别为 `build/debian/` 与 `build/debian-wifi/`，互不覆盖。
+`scripts/debian-build.sh` 步骤：构建静态 Go 二进制（`virtagentd`/`virtagent`/`virtagent-fetch`）→ 打包 `.deb`（含 systemd unit、配置、安装器 `/usr/sbin/virtagent-install`、更新脚本）→ 生成对应变体的 APT 仓库 → `mmdebstrap` 构建 Debian 13 Trixie rootfs（标准版使用 `debian/packages.txt`，含 `network-manager`、`whiptail`（Debian 安装器风格 TUI 依赖）、`ovmf`（UEFI 虚拟机固件）与 `genisoimage`（cloud-init seed ISO 生成）；WiFi 版通过 `--wifi` 额外合并 `debian/packages-wifi.txt`，加入主流 WiFi 固件 `firmware-iwlwifi`/`firmware-atheros`/`firmware-realtek`/`firmware-brcm80211`/`firmware-mediatek`/`firmware-misc-nonfree`/`firmware-libertas`/`firmware-ti-connectivity`/`firmware-zd1211`/`atmel-firmware` 与 `wireless-regdb`/`wpasupplicant`/`iw`/`rfkill`）→ chroot 定制（含安全裁剪，`/etc/dpkg/dpkg.cfg.d/99-virtagentos-trim` 持久 `path-exclude` 文档/man/locale/未使用 QEMU 与 GRUB 非运行时文件；NetworkManager 配置并屏蔽 systemd-networkd；Live ISO tty1 自动安装向导服务与 `getty@tty1` 的 `boot=live` 条件 drop-in）并生成 squashfs + BIOS/UEFI 双引导 hybrid ISO。UEFI ESP GPT 修正在 `debian/patch-gpt-esp.py`。两版构建目录分别为 `build/debian/` 与 `build/debian-wifi/`，互不覆盖。
 
 构建日志：`logs/debian-build.log` / `logs/debian-build-wifi.log`、`logs/debian-mmdebstrap.log`、`logs/debian-customize.log`、`logs/debian-xorriso.log`、`logs/debian-build-disk.log` / `logs/debian-build-disk-wifi.log`、`logs/debian-disk-grub.log`。
 
 ## 3. Debian Live ISO 引导式安装到磁盘
 
-启动 Live ISO（BIOS/UEFI）后，**tty1 自动进入 VirtAgentOS 全英文安装向导**（界面/提示/错误/`--help` 均为英文）；串口 ttyS0 仍可用 `root / virtagent` 登录并手动执行 `virtagent-install`（安装后的系统恢复 tty1 普通 getty 登录）。
+启动 Live ISO（BIOS/UEFI）后，**tty1 自动进入 VirtAgentOS 全英文 Debian 安装器风格全屏 TUI 安装向导**（whiptail/newt，界面/提示/错误/`--help` 均为英文，控制台分辨率 `1024x768`）；串口 ttyS0 仍可用 `root / virtagent` 登录并手动执行 `virtagent-install`（TUI 自动适配 80x24 终端；安装后的系统恢复 tty1 普通 getty 登录）。
 
-向导流程：选择目标磁盘 → 选择 BIOS/UEFI 与 MBR/GPT → 自动分区（自定义根/数据分区大小、文件系统、swap、ESP）或手动分区/复用已有分区（菜单可直接运行 `parted`/`fdisk`/`gdisk`/`sfdisk`）→ 选择主网卡并逐网卡配置 DHCP/静态 IP/网关/DNS（也可选“不配置”）→ `ping github.com` 连通性检查；ping 通后可选查询 root SSH 公钥（GitHub/GitLab/Gitee/Codeberg 用户名或自定义 URL，校验并去重后写入目标系统 `/root/.ssh/authorized_keys`）→ 隐藏输入并二次确认 root 密码 → 摘要并输入 `yes`（`Type yes to continue:`）确认 → 安装完成后（`Installation complete.`）**默认自动重启**进入已安装系统（提示 `Rebooting into the installed system in 2 seconds...`；`--no-reboot` 可关闭自动重启留在 Live 环境）。分区大小输入必须带 `G`/`M` 单位（如 `4G`、`512M`）；裸数字或过小值会即时提示并重新询问，不会退出安装。
+向导流程（全部为 TUI 菜单/输入框/确认框/进度条）：选择目标磁盘 → 选择 BIOS/UEFI 与 MBR/GPT → 自动分区（自定义根/数据分区大小、文件系统、swap、ESP）或手动分区/复用已有分区（菜单可直接运行 `parted`/`fdisk`/`gdisk`/`sfdisk`）→ 选择主网卡并逐网卡配置 DHCP/静态 IP/网关/DNS（也可选“不配置”）→ `ping github.com` 连通性检查；ping 通后可选查询 root SSH 公钥（GitHub/GitLab/Gitee/Codeberg 用户名或自定义 URL，校验并去重后写入目标系统 `/root/.ssh/authorized_keys`）→ 隐藏输入并二次确认 root 密码 → 摘要对话框并用 `Install`/`Cancel` 按钮确认 → 安装进度百分比对话框 → 完成后（`Installation complete.`）**默认自动重启**进入已安装系统（提示 `Rebooting into the installed system in 2 seconds...`；`--no-reboot` 可关闭自动重启留在 Live 环境）。分区大小输入必须带 `G`/`M` 单位（如 `4G`、`512M`）；裸数字或过小值会弹出 `Invalid partition size` 对话框提示并重新询问，不会退出安装。非交互 `--yes` 与旧管道模式保持纯文本输出与 `Type yes to continue:` 确认。
 
 ```bash
-# 交互向导（tty1 自动启动，也可在串口/终端手动运行）
+# 交互向导（tty1 自动启动，也可在串口/终端手动运行；Debian 安装器风格全屏 TUI）
 virtagent-install
 
-# 兼容旧用法：确认 yes 后按默认单分区 ext4 安装（未指定密码时保留镜像默认 root/virtagent）
-virtagent-install /dev/vda
+# 兼容旧用法（管道/非 TTY）：确认 yes 后按默认单分区 ext4 安装（未指定密码时保留镜像默认 root/virtagent）
+echo yes | virtagent-install /dev/vda
 
 # 非交互自定义分区 + root 密码 + 主网卡 + 多网卡（ens3 DHCP，ens4 静态且为主网卡）
 virtagent-install --yes --disk /dev/vda --boot bios --layout mbr \
@@ -119,6 +119,11 @@ bash scripts/dev-deploy.sh    # 部署到 /usr/local/bin 并注册 virtagentd.se
 | `VIRTAGENT_UPDATE_SOURCE` | 空 | 初始默认更新源 URL |
 | `VIRTAGENT_UPDATE_SCRIPT` | `/usr/libexec/virtagentos/virtagent-update` | zip 更新脚本路径 |
 | `VIRTAGENT_SYNC_SECONDS` | `2` | 状态同步/崩溃检测周期 |
+| `VIRTAGENT_MONITOR_ENABLED` | `true` | 是否将系统资源采样写入 SQLite（为 false 时仍可实时查看快照） |
+| `VIRTAGENT_MONITOR_INTERVAL` | `5` | 资源监控采样/记录间隔秒数（1–3600） |
+| `VIRTAGENT_MONITOR_RETENTION_DAYS` | `7` | SQLite 监控指标/配置快照保留天数（1–3650） |
+| `VIRTAGENT_MONITOR_DB` | `<dataDir>/monitor.db` | SQLite 监控数据库路径（默认 `/var/lib/virtagentos/monitor.db`） |
+| `VIRTAGENT_MONITOR_PROC` / `VIRTAGENT_MONITOR_SYS` | `/proc` / `/sys` | `/proc` 与 `/sys` 根路径（测试可指向 fixture 目录；正常运行时无需配置） |
 
 ## 6. 系统更新
 
@@ -128,19 +133,19 @@ bash scripts/dev-deploy.sh    # 部署到 /usr/local/bin 并注册 virtagentd.se
 ## 7. 自动化验证
 
 ```bash
-# API/CLI 端到端（需先 dev-deploy；当前 263 项）
+# API/CLI 端到端（需先 dev-deploy；当前 285 项）
 bash scripts/verify-e2e.sh | tee artifacts/verification-e2e.log
 
 # Web 控制台（Windows Node + Edge；可设置 VIRTAGENT_WEB 指向 WSL IP）
 "/mnt/c/Program Files/nodejs/node.exe" scripts/web-ui-smoke.mjs
 
-# Debian 标准版 ISO（BIOS + UEFI + tty1 安装向导 + 断言不包含 WiFi；当前 32 项）
+# Debian 标准版 ISO（BIOS + UEFI + tty1 安装向导 + 断言不包含 WiFi + 监控 SQLite + 1024x768/whiptail；当前 36 项）
 python3 scripts/debian-iso-test.py --iso artifacts/debian/virtagentos-debian-0.1.0-amd64.iso
 
-# Debian WiFi 版 ISO（BIOS + UEFI + 断言包含 WiFi 固件/模块/工具；当前 32 项）
+# Debian WiFi 版 ISO（BIOS + UEFI + 断言包含 WiFi 固件/模块/工具 + 监控 SQLite + 1024x768/whiptail；当前 36 项）
 python3 scripts/debian-iso-test.py --wifi --iso artifacts/debian-wifi/virtagentos-debian-0.1.0-amd64-wifi.iso
 
-# 持久化 qcow2（标准版 / WiFi 版；当前各 28 项）
+# 持久化 qcow2（标准版 / WiFi 版；当前各 30 项）
 python3 scripts/debian-disk-test.py --image artifacts/debian/virtagentos-debian-0.1.0-amd64.qcow2
 python3 scripts/debian-disk-test.py --wifi --image artifacts/debian-wifi/virtagentos-debian-0.1.0-amd64-wifi.qcow2
 
@@ -154,7 +159,7 @@ python3 scripts/install-test.py --wifi --iso artifacts/debian-wifi/virtagentos-d
 python3 scripts/install-test.py --wifi --iso artifacts/debian-wifi/virtagentos-debian-0.1.0-amd64-wifi.iso \
   --boot uefi --root-fs btrfs --data-fs vfat --disk-size 6G --root-size 3G
 
-# 交互式安装向导端到端验证（当前 31 项；加 --manual 验证手动分区复用 32 项）
+# 交互式 TUI 安装向导端到端验证（自动分区 41 项；加 --manual 验证手动分区复用 44 项）
 python3 scripts/install-wizard-test.py --iso artifacts/debian/virtagentos-debian-0.1.0-amd64.iso
 python3 scripts/install-wizard-test.py --manual --iso artifacts/debian/virtagentos-debian-0.1.0-amd64.iso
 ```

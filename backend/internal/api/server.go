@@ -58,6 +58,12 @@ func (s *Server) routes() {
 
 	m.HandleFunc("GET /api/v1/system/info", s.auth(s.handleSystemInfo))
 	m.HandleFunc("GET /api/v1/storage", s.auth(s.handleStorage))
+	m.HandleFunc("GET /api/v1/monitor/snapshot", s.auth(s.handleMonitorSnapshot))
+	m.HandleFunc("POST /api/v1/monitor/sample", s.auth(s.handleMonitorSample))
+	m.HandleFunc("GET /api/v1/monitor/history", s.auth(s.handleMonitorHistory))
+	m.HandleFunc("GET /api/v1/monitor/config-history", s.auth(s.handleMonitorConfigHistory))
+	m.HandleFunc("GET /api/v1/monitor/cpu-policy", s.auth(s.handleMonitorCPUPolicyGet))
+	m.HandleFunc("PUT /api/v1/monitor/cpu-policy", s.auth(s.handleMonitorCPUPolicyPut))
 	m.HandleFunc("GET /api/v1/system/update", s.auth(s.handleSystemUpdateGet))
 	m.HandleFunc("PUT /api/v1/system/update/config", s.auth(s.handleSystemUpdateConfigPut))
 	m.HandleFunc("POST /api/v1/system/update/check", s.auth(s.handleSystemUpdateCheck))
@@ -67,6 +73,8 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/vms", s.auth(s.handleVMList))
 	m.HandleFunc("POST /api/v1/vms", s.auth(s.handleVMCreate))
 	m.HandleFunc("GET /api/v1/vms/{id}", s.auth(s.handleVMGet))
+	m.HandleFunc("PUT /api/v1/vms/{id}", s.auth(s.handleVMUpdate))
+	m.HandleFunc("PATCH /api/v1/vms/{id}", s.auth(s.handleVMUpdate))
 	m.HandleFunc("DELETE /api/v1/vms/{id}", s.auth(s.handleVMDelete))
 	m.HandleFunc("POST /api/v1/vms/{id}/start", s.auth(s.handleVMStart))
 	m.HandleFunc("POST /api/v1/vms/{id}/stop", s.auth(s.handleVMStop))
@@ -80,6 +88,11 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/vms/{id}/screenshot", s.auth(s.handleVMScreenshot))
 	m.HandleFunc("GET /api/v1/vms/{id}/log", s.auth(s.handleVMLog))
 	m.HandleFunc("POST /api/v1/vms/{id}/eject-iso", s.auth(s.handleVMEjectISO))
+	m.HandleFunc("POST /api/v1/vms/{id}/clone", s.auth(s.handleVMClone))
+	m.HandleFunc("GET /api/v1/vms/{id}/snapshots", s.auth(s.handleVMSnapshotList))
+	m.HandleFunc("POST /api/v1/vms/{id}/snapshots", s.auth(s.handleVMSnapshotCreate))
+	m.HandleFunc("POST /api/v1/vms/{id}/snapshots/{name}/revert", s.auth(s.handleVMSnapshotRevert))
+	m.HandleFunc("DELETE /api/v1/vms/{id}/snapshots/{name}", s.auth(s.handleVMSnapshotDelete))
 
 	m.HandleFunc("GET /api/v1/files", s.auth(s.handleFileList))
 	m.HandleFunc("GET /api/v1/files/usage", s.auth(s.handleFileUsage))
@@ -105,6 +118,15 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/tasks", s.auth(s.handleTaskList))
 	m.HandleFunc("GET /api/v1/tasks/{id}", s.auth(s.handleTaskGet))
 	m.HandleFunc("POST /api/v1/tasks/{id}/cancel", s.auth(s.handleTaskCancel))
+
+	m.HandleFunc("GET /api/v1/schedules", s.auth(s.handleScheduleList))
+	m.HandleFunc("POST /api/v1/schedules", s.auth(s.handleScheduleCreate))
+	m.HandleFunc("GET /api/v1/schedules/{id}", s.auth(s.handleScheduleGet))
+	m.HandleFunc("PUT /api/v1/schedules/{id}", s.auth(s.handleScheduleUpdate))
+	m.HandleFunc("DELETE /api/v1/schedules/{id}", s.auth(s.handleScheduleDelete))
+	m.HandleFunc("PUT /api/v1/schedules/{id}/enabled", s.auth(s.handleScheduleEnabled))
+	m.HandleFunc("POST /api/v1/schedules/{id}/run", s.auth(s.handleScheduleRun))
+	m.HandleFunc("GET /api/v1/schedules/{id}/runs", s.auth(s.handleScheduleRuns))
 
 	m.HandleFunc("GET /api/v1/events", s.auth(s.handleEvents))
 	m.HandleFunc("GET /api/v1/audit", s.auth(s.handleAudit))
@@ -273,20 +295,106 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"health": s.app.Health(),
 		"settings": map[string]any{
-			"bridge":         s.app.Cfg.Bridge,
-			"bridgeCidr":     s.app.Cfg.BridgeCIDR,
-			"libvirtSocket":  s.app.Cfg.LibvirtSocket,
-			"dataDir":        s.app.Cfg.DataDir,
-			"fileRoot":       s.app.Files.Root(),
-			"accelMode":      s.app.Cfg.AccelMode,
-			"vncListen":      s.app.Cfg.VNCListen,
-			"vncShareListen": s.app.Cfg.VNCShareListen,
-			"statusSyncSecs": int(s.app.Cfg.StatusSyncEvery.Seconds()),
-			"version":        s.app.Version,
-			"updateRoot":     s.app.Cfg.UpdateRootClean(),
-			"updateScript":   s.app.Cfg.UpdateScript,
+			"bridge":               s.app.Cfg.Bridge,
+			"bridgeCidr":           s.app.Cfg.BridgeCIDR,
+			"libvirtSocket":        s.app.Cfg.LibvirtSocket,
+			"dataDir":              s.app.Cfg.DataDir,
+			"fileRoot":             s.app.Files.Root(),
+			"accelMode":            s.app.Cfg.AccelMode,
+			"vncListen":            s.app.Cfg.VNCListen,
+			"vncShareListen":       s.app.Cfg.VNCShareListen,
+			"statusSyncSecs":       int(s.app.Cfg.StatusSyncEvery.Seconds()),
+			"version":              s.app.Version,
+			"updateRoot":           s.app.Cfg.UpdateRootClean(),
+			"updateScript":         s.app.Cfg.UpdateScript,
+			"monitorEnabled":       s.app.Cfg.MonitorEnabled,
+			"monitorIntervalSecs":  int(s.app.Cfg.MonitorInterval.Seconds()),
+			"monitorRetentionDays": s.app.Cfg.MonitorRetentionDays,
+			"monitorDatabase":      s.app.Cfg.MonitorDBPath(),
 		},
 	})
+}
+
+func (s *Server) monitorUnavailable(w http.ResponseWriter) bool {
+	if s.app.Monitor == nil {
+		writeErr(w, http.StatusServiceUnavailable, "monitor_unavailable", "系统资源监控服务未初始化")
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleMonitorSnapshot(w http.ResponseWriter, r *http.Request) {
+	if s.monitorUnavailable(w) {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.app.Monitor.Snapshot())
+}
+
+func (s *Server) handleMonitorSample(w http.ResponseWriter, r *http.Request) {
+	if s.monitorUnavailable(w) {
+		return
+	}
+	snap, err := s.app.Monitor.SampleNow("manual")
+	s.auditOp(r, "monitor.sample", "system", "monitor", map[string]any{"reason": "manual"}, err)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "monitor_sample_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleMonitorHistory(w http.ResponseWriter, r *http.Request) {
+	if s.monitorUnavailable(w) {
+		return
+	}
+	hist, err := s.app.Monitor.History(r.URL.Query().Get("window"), queryLimit(r, 240))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, hist)
+}
+
+func (s *Server) handleMonitorConfigHistory(w http.ResponseWriter, r *http.Request) {
+	if s.monitorUnavailable(w) {
+		return
+	}
+	snaps, err := s.app.Monitor.ConfigHistory(queryLimit(r, 20))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "monitor_config_history_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"snapshots": snaps})
+}
+
+func (s *Server) handleMonitorCPUPolicyGet(w http.ResponseWriter, r *http.Request) {
+	if s.monitorUnavailable(w) {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.app.Monitor.CPUPolicy())
+}
+
+func (s *Server) handleMonitorCPUPolicyPut(w http.ResponseWriter, r *http.Request) {
+	if s.monitorUnavailable(w) {
+		return
+	}
+	var req model.CPUGovernorRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	policy, err := s.app.Monitor.SetCPUGovernor(req.Governor)
+	s.auditOp(r, "monitor.cpu_policy", "system", "cpu", map[string]any{"governor": strings.TrimSpace(req.Governor)}, err)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrMonitorUnsupported), errors.Is(err, service.ErrMonitorInvalidGovernor):
+			writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		default:
+			writeErr(w, http.StatusInternalServerError, "cpu_policy_failed", err.Error())
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, policy)
 }
 
 func (s *Server) handleStorage(w http.ResponseWriter, r *http.Request) {
@@ -426,6 +534,89 @@ func (s *Server) handleVMEjectISO(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	vm, err := s.app.VMs.EjectISO(id)
 	s.auditOp(r, "vm.eject-iso", "vm", id, map[string]any{"vm": id}, err)
+	if err != nil {
+		opError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, vm)
+}
+
+func (s *Server) handleVMUpdate(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req model.UpdateVMRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	vm, err := s.app.VMs.Update(id, req)
+	s.auditOp(r, "vm.update", "vm", id, map[string]any{"vm": id}, err)
+	if err != nil {
+		opError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, vm)
+}
+
+func (s *Server) handleVMClone(w http.ResponseWriter, r *http.Request) {
+	sourceID := r.PathValue("id")
+	var req model.CloneVMRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	task := s.submitTask(r, "vm.clone", "vm", req.Name, "vm.clone", map[string]any{"source": sourceID, "name": req.Name, "description": req.Description}, func(ctx context.Context, h *service.TaskHandle) (any, error) {
+		vm, err := s.app.VMs.Clone(ctx, sourceID, req, h)
+		if err != nil {
+			return nil, err
+		}
+		h.SetResource(vm.ID, vm.Name)
+		return vm, nil
+	})
+	writeTaskAccepted(w, task)
+}
+
+func (s *Server) handleVMSnapshotList(w http.ResponseWriter, r *http.Request) {
+	snaps, err := s.app.VMs.ListSnapshots(r.PathValue("id"))
+	if err != nil {
+		opError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"snapshots": snaps})
+}
+
+func (s *Server) handleVMSnapshotCreate(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req model.CreateSnapshotRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	sn, err := s.app.VMs.CreateSnapshot(id, req)
+	s.auditOp(r, "vm.snapshot.create", "vm", id, map[string]any{"vm": id, "name": req.Name}, err)
+	if err != nil {
+		opError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, sn)
+}
+
+func (s *Server) handleVMSnapshotRevert(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	name := r.PathValue("name")
+	vm, err := s.app.VMs.RevertSnapshot(id, name)
+	s.auditOp(r, "vm.snapshot.revert", "vm", id, map[string]any{"vm": id, "name": name}, err)
+	if err != nil {
+		opError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, vm)
+}
+
+func (s *Server) handleVMSnapshotDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	name := r.PathValue("name")
+	vm, err := s.app.VMs.DeleteSnapshot(id, name)
+	s.auditOp(r, "vm.snapshot.delete", "vm", id, map[string]any{"vm": id, "name": name}, err)
 	if err != nil {
 		opError(w, err)
 		return
@@ -803,6 +994,137 @@ func (s *Server) handleTaskCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "taskId": id})
+}
+
+func (s *Server) writeScheduleError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, service.ErrScheduleNotFound):
+		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, service.ErrScheduleInvalid):
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+	case errors.Is(err, service.ErrScheduleBusy):
+		writeErr(w, http.StatusConflict, "conflict", err.Error())
+	default:
+		writeErr(w, http.StatusInternalServerError, "schedule_failed", err.Error())
+	}
+}
+
+func scheduleAuditParams(t *model.ScheduledTask) map[string]any {
+	return map[string]any{
+		"name":           t.Name,
+		"scheduleType":   t.ScheduleType,
+		"timeOfDay":      t.TimeOfDay,
+		"weekday":        t.Weekday,
+		"timeoutSeconds": t.TimeoutSeconds,
+		"enabled":        t.Enabled,
+		"scriptBytes":    len(t.Script),
+	}
+}
+
+func (s *Server) handleScheduleList(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"schedules":  s.app.Schedules.List(),
+		"serverTime": time.Now().UTC(),
+	})
+}
+
+func (s *Server) handleScheduleGet(w http.ResponseWriter, r *http.Request) {
+	t, err := s.app.Schedules.Get(r.PathValue("id"))
+	if err != nil {
+		s.writeScheduleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleScheduleCreate(w http.ResponseWriter, r *http.Request) {
+	var req model.ScheduledTaskRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	t, err := s.app.Schedules.Create(req, actorOf(r))
+	params := map[string]any{"name": req.Name, "scheduleType": req.ScheduleType, "timeOfDay": req.TimeOfDay, "weekday": req.Weekday, "enabled": req.Enabled, "scriptBytes": len(req.Script)}
+	s.auditOp(r, "schedule.create", "schedule", func() string {
+		if t != nil {
+			return t.ID
+		}
+		return ""
+	}(), params, err)
+	if err != nil {
+		s.writeScheduleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, t)
+}
+
+func (s *Server) handleScheduleUpdate(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req model.ScheduledTaskRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	t, err := s.app.Schedules.Update(id, req)
+	params := map[string]any{"name": req.Name, "scheduleType": req.ScheduleType, "timeOfDay": req.TimeOfDay, "weekday": req.Weekday, "enabled": req.Enabled, "scriptBytes": len(req.Script)}
+	s.auditOp(r, "schedule.update", "schedule", id, params, err)
+	if err != nil {
+		s.writeScheduleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleScheduleDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	err := s.app.Schedules.Delete(id)
+	s.auditOp(r, "schedule.delete", "schedule", id, map[string]any{"scheduleId": id}, err)
+	if err != nil {
+		s.writeScheduleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": id})
+}
+
+func (s *Server) handleScheduleEnabled(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req model.ScheduleEnabledRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	t, err := s.app.Schedules.SetEnabled(id, req.Enabled)
+	action := "schedule.disable"
+	if req.Enabled {
+		action = "schedule.enable"
+	}
+	s.auditOp(r, action, "schedule", id, map[string]any{"enabled": req.Enabled}, err)
+	if err != nil {
+		s.writeScheduleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (s *Server) handleScheduleRun(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	task, err := s.app.Schedules.Trigger(id, "manual", actorOf(r))
+	s.auditOp(r, "schedule.run", "schedule", id, map[string]any{"scheduleId": id}, err)
+	if err != nil {
+		s.writeScheduleError(w, err)
+		return
+	}
+	writeTaskAccepted(w, task)
+}
+
+func (s *Server) handleScheduleRuns(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	runs, err := s.app.Schedules.Runs(id, queryLimit(r, 20))
+	if err != nil {
+		s.writeScheduleError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"scheduleId": id, "runs": runs})
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {

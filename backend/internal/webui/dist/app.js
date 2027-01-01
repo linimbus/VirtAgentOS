@@ -172,6 +172,34 @@
     do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
     return n.toFixed(1) + ' ' + units[i];
   }
+  function fmtRate(n) {
+    n = Number(n || 0);
+    if (!isFinite(n) || n <= 0) return '0 B/s';
+    const units = ['B/s', 'KiB/s', 'MiB/s', 'GiB/s'];
+    let i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return n.toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+  }
+  function fmtFreq(mhz) {
+    const v = Number(mhz || 0);
+    if (!isFinite(v) || v <= 0) return '—';
+    return v >= 1000 ? (v / 1000).toFixed(2) + ' GHz' : v.toFixed(0) + ' MHz';
+  }
+  function fmtUptime(sec) {
+    sec = Number(sec || 0);
+    if (!isFinite(sec) || sec <= 0) return '—';
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    if (d > 0) return d + ' 天 ' + h + ' 小时';
+    if (h > 0) return h + ' 小时 ' + m + ' 分';
+    return m + ' 分 ' + Math.floor(sec % 60) + ' 秒';
+  }
+  function fmtTimeShort(s) {
+    const d = new Date(s);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
   function statusBadge(s) {
     const map = {
       running: '运行中', stopped: '已停止', paused: '已暂停', crashed: '异常退出',
@@ -265,7 +293,9 @@
     { key: 'files', hash: '#/files', icon: '▤', label: '文件管理' },
     { key: 'network', hash: '#/network', icon: '⇄', label: '网络' },
     { key: 'tasks', hash: '#/tasks', icon: '≡', label: '任务中心' },
+    { key: 'schedules', hash: '#/schedules', icon: '◷', label: '定时任务' },
     { key: 'update', hash: '#/update', icon: '⟳', label: '系统更新' },
+    { key: 'monitor', hash: '#/monitor', icon: '◉', label: '资源监控' },
     { key: 'system', hash: '#/system', icon: '♥', label: '系统状态' },
   ];
   function renderShell(active, title, content) {
@@ -389,6 +419,7 @@
                        <button class="btn btn-sm" onclick="vmAction('${id}','force-stop')">强制停止</button>
                        <button class="btn btn-sm" onclick="vmAction('${id}','reboot')">重启</button>`
                     : `<button class="btn btn-sm btn-primary" onclick="vmAction('${id}','start')">启动</button>`}
+                  <button class="btn btn-sm" onclick="vmClone('${id}','${esc(vm.name)}')">克隆</button>
                   <button class="btn btn-sm btn-danger" onclick="vmDelete('${id}','${esc(vm.name)}')">删除</button>
                 </div></td>
               </tr>`;
@@ -403,97 +434,280 @@
     addTimer(load, 3000);
   }
 
-  async function viewVMCreate() {
+  let vmFormCtx = { images: [], nets: [], isos: [], pci: [] };
+
+  function optsHtml(pairs, selected) {
+    return pairs.map(([v, label]) => `<option value="${esc(v)}" ${String(v) === String(selected == null ? '' : selected) ? 'selected' : ''}>${esc(label)}</option>`).join('');
+  }
+  const DISK_FORMATS = [['qcow2', 'qcow2'], ['raw', 'raw']];
+  const DISK_BUSES = [['virtio', 'virtio'], ['scsi', 'scsi'], ['sata', 'sata'], ['ide', 'ide'], ['usb', 'usb']];
+  const DISK_CACHES = [['', '默认'], ['none', 'none'], ['writeback', 'writeback'], ['writethrough', 'writethrough'], ['unsafe', 'unsafe'], ['directsync', 'directsync']];
+  const DISK_IOS = [['', '默认'], ['threads', 'threads'], ['native', 'native'], ['io_uring', 'io_uring']];
+  const DISK_DISCARDS = [['ignore', 'ignore'], ['unmap', 'unmap']];
+  const NIC_MODELS = [['virtio', 'virtio'], ['e1000', 'e1000'], ['e1000e', 'e1000e'], ['vmxnet3', 'vmxnet3'], ['rtl8139', 'rtl8139']];
+
+  function diskImageOpts(selected) {
+    let html = `<option value="">无（空白磁盘）</option>`;
+    const known = new Set(['']);
+    vmFormCtx.images.forEach((im) => {
+      known.add(im.id);
+      html += `<option value="${esc(im.id)}" ${im.id === selected ? 'selected' : ''}>${esc(im.name)}（虚拟 ${fmtBytes(im.virtualSizeBytes)}）</option>`;
+    });
+    if (selected && !known.has(selected)) html += `<option value="${esc(selected)}" selected>当前镜像 ${esc(selected)}</option>`;
+    return html;
+  }
+  function vmDiskRowHtml(d, isEdit, allowRemove) {
+    d = d || {};
+    const path = d.path || '';
+    return `<div class="vm-row vm-disk-row">
+      <input type="hidden" class="d-path" value="${esc(path)}" />
+      <div class="field"><label>容量 (GiB)</label><input class="d-size" type="number" min="1" max="65536" value="${esc(d.sizeGiB || 5)}" required /></div>
+      <div class="field"><label>格式</label><select class="d-format" ${path ? 'disabled' : ''}>${optsHtml(DISK_FORMATS, d.format || 'qcow2')}</select></div>
+      <div class="field"><label>总线</label><select class="d-bus">${optsHtml(DISK_BUSES, d.bus || 'virtio')}</select></div>
+      <div class="field"><label>缓存</label><select class="d-cache">${optsHtml(DISK_CACHES, d.cache || '')}</select></div>
+      <div class="field"><label>IO</label><select class="d-io">${optsHtml(DISK_IOS, d.io || '')}</select></div>
+      <div class="field"><label>Discard</label><select class="d-discard">${optsHtml(DISK_DISCARDS, d.discard || 'ignore')}</select></div>
+      <div class="field"><label>基础镜像</label><select class="d-image">${diskImageOpts(d.imageId || '')}</select></div>
+      <div class="field"><label class="check-row"><input class="d-readonly" type="checkbox" ${d.readonly ? 'checked' : ''} /> <span>只读</span></label></div>
+      ${path ? `<div class="small muted mono vm-row-path">${esc(path)}</div>` : ''}
+      ${allowRemove ? `<div class="field"><button type="button" class="btn btn-sm btn-danger" onclick="this.closest('.vm-disk-row').remove()">移除</button></div>` : ''}
+    </div>`;
+  }
+  function vmNICRowHtml(n, isEdit, allowRemove) {
+    n = n || {};
+    const mac = n.mac || '';
+    const netOpts = vmFormCtx.nets.length ? vmFormCtx.nets : [{ name: 'va-br0' }];
+    return `<div class="vm-row vm-nic-row">
+      <div class="field"><label>网络</label><select class="n-network">${netOpts.map((b) => `<option value="${esc(b.name)}" ${(n.network || '') === b.name ? 'selected' : ''}>${esc(b.name)}${b.cidr ? ' · ' + esc(b.cidr) : ''}</option>`).join('')}</select></div>
+      <div class="field"><label>网卡型号</label><select class="n-model">${optsHtml(NIC_MODELS, n.model || 'virtio')}</select></div>
+      <div class="field"><label>MAC 地址</label><input class="n-mac" value="${esc(mac)}" placeholder="留空自动生成" ${mac ? 'readonly' : ''} /></div>
+      ${allowRemove ? `<div class="field"><button type="button" class="btn btn-sm btn-danger" onclick="this.closest('.vm-nic-row').remove()">移除</button></div>` : ''}
+    </div>`;
+  }
+
+  async function viewVMForm(vmId) {
+    let existing = null;
     let images = [], nets = [], isos = [], pciDevices = [];
     let pciMeta = { iommuEnabled: false, vfioAvailable: false };
     try {
-      const [imgData, netData, isoData, pciData] = await Promise.all([
+      const tasks = [
         api('/images'), api('/networks'), api('/isos'),
         api('/pci').catch(() => ({ devices: [], iommuEnabled: false, vfioAvailable: false })),
-      ]);
+      ];
+      if (vmId) tasks.push(api('/vms/' + encodeURIComponent(vmId)));
+      const [imgData, netData, isoData, pciData, vmData] = await Promise.all(tasks);
       images = imgData.images || [];
       nets = (netData.bridges || []).filter((b) => b.managed);
       isos = isoData.isos || [];
       pciDevices = pciData.devices || [];
       pciMeta = { iommuEnabled: !!pciData.iommuEnabled, vfioAvailable: !!pciData.vfioAvailable };
+      existing = vmData || null;
     } catch (e) {
-      renderShell('vms', '创建虚拟机', `<div class="card"><div class="form-error">${esc(e.message)}</div></div>`);
+      renderShell('vms', vmId ? '编辑虚拟机' : '创建虚拟机', `<div class="card"><div class="form-error">${esc(e.message)}</div></div>`);
       return;
     }
-    const netOpts = nets.length ? nets : [{ name: 'va-br0' }];
-    const wantedISO = state.pendingISO || '';
-    state.pendingISO = null;
+    vmFormCtx = { images, nets, isos, pci: pciDevices };
+    const isEdit = !!existing;
+    if (isEdit) {
+      if (!existing.disks || !existing.disks.length) existing.disks = [{ path: existing.diskPath, sizeGiB: existing.diskSizeGiB || 5, format: 'qcow2', bus: 'virtio', discard: 'ignore', imageId: existing.imageId || '' }];
+      if (!existing.nics || !existing.nics.length) existing.nics = [{ network: existing.network || 'va-br0', model: 'virtio', mac: existing.mac || '' }];
+    }
+    const netOpts = nets.length ? nets : [{ name: (existing && existing.network) || 'va-br0' }];
+    const wantedISO = (existing && existing.isoPath) || state.pendingISO || '';
+    if (!isEdit) state.pendingISO = null;
+    const primaryDisk = isEdit ? existing.disks[0] : {};
+    const primaryNic = isEdit ? existing.nics[0] : {};
+    const extraDisks = isEdit ? existing.disks.slice(1) : [];
+    const extraNics = isEdit ? existing.nics.slice(1) : [];
+    const ci = (existing && existing.cloudInit) || {};
+    const existingPCI = new Set((existing && existing.pciDevices) || []);
     const pciHtml = pciDevices.length
       ? `<div class="pci-list">${pciDevices.map((d) => `<label class="pci-item">
-          <input type="checkbox" name="f-pci" value="${esc(d.address)}" />
+          <input type="checkbox" name="f-pci" value="${esc(d.address)}" ${existingPCI.has(d.address) ? 'checked' : ''} />
           <span><strong class="mono">${esc(d.address)}</strong> · ${esc(d.className || 'PCI device')}
             <span class="small muted">${d.vendorName ? ' · ' + esc(d.vendorName) : ''} (${esc(d.vendorId || '')}:${esc(d.deviceId || '')})${d.driver ? ' · 驱动 ' + esc(d.driver) : ''}${d.iommuGroup ? ' · IOMMU 组 ' + d.iommuGroup : ''}${d.bootVga ? ' · 主显示 GPU' : ''}</span>
           </span>
         </label>`).join('')}</div>`
       : '<div class="small muted pci-empty">未检测到可直通的 PCIe 设备（宿主机需暴露 /sys/bus/pci/devices）</div>';
-    renderShell('vms', '创建虚拟机', `
+    const title = isEdit ? '编辑虚拟机' : '创建虚拟机';
+    const pciSelected = (existing && existing.pciDevices) || [];
+    const usbText = ((existing && existing.usbDevices) || []).map((u) => `${u.vendorId}:${u.productId}`).join(', ');
+    const isoOpts = [`<option value="">不使用 ISO（从硬盘启动）</option>`].concat(
+      isos.map((iso) => `<option value="${esc(iso.path)}" ${wantedISO === iso.path ? 'selected' : ''}>${esc(iso.name)}（${fmtBytes(iso.size)}）</option>`)
+    );
+    if (wantedISO && !isos.some((x) => x.path === wantedISO)) isoOpts.push(`<option value="${esc(wantedISO)}" selected>当前 ISO ${esc(wantedISO)}</option>`);
+
+    renderShell('vms', title, `
       <div class="page-head">
-        <div><h1>创建虚拟机</h1><p>配置 CPU、内存、磁盘、基础镜像、网络和 PCIe 直通设备，提交后由异步任务完成创建</p></div>
-        <div class="actions"><button class="btn" onclick="go('#/vms')">返回列表</button></div>
+        <div><h1>${title}</h1><p>${isEdit ? '修改虚拟机配置（运行中仅支持描述、自动启动、内存 balloon 与磁盘扩容，其余修改需先关机）' : '配置 CPU、内存、固件、多磁盘、多网卡、cloud-init、显示/外设与 PCIe 直通，提交后由异步任务完成创建'}</p></div>
+        <div class="actions"><button class="btn" onclick="go('${isEdit ? '#/vms/' + encodeURIComponent(existing.id) : '#/vms'}')">返回</button></div>
       </div>
-      <div class="card" style="max-width:920px">
+      <div class="card" style="max-width:1100px">
         <form id="create-form">
+          <div class="form-section-title">基本信息</div>
           <div class="form-grid">
             <div class="field">
               <label>名称 *</label>
-              <input id="f-name" placeholder="如 demo-vm" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,62}" />
+              <input id="f-name" placeholder="如 demo-vm" required pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,62}" value="${esc(existing ? existing.name : '')}" ${isEdit ? 'readonly' : ''} />
               <span class="hint">字母或数字开头，可含 _ . -，最长 63 字符</span>
             </div>
             <div class="field">
               <label>描述</label>
-              <input id="f-desc" placeholder="可选" />
+              <input id="f-desc" placeholder="可选" value="${esc(existing ? (existing.description || '') : '')}" />
             </div>
             <div class="field">
               <label>vCPU *</label>
-              <input id="f-vcpu" type="number" min="1" max="64" value="1" required />
+              <input id="f-vcpu" type="number" min="1" max="64" value="${existing ? existing.vcpus : 1}" required />
+              <span class="hint">${existing && existing.state === 'running' ? '运行中不能修改 vCPU' : ''}</span>
             </div>
             <div class="field">
               <label>内存 (MiB) *</label>
-              <input id="f-mem" type="number" min="128" step="64" value="512" required />
+              <input id="f-mem" type="number" min="128" step="64" value="${existing ? existing.memoryMiB : 512}" required />
             </div>
             <div class="field">
-              <label>磁盘容量 (GiB) *</label>
-              <input id="f-disk" type="number" min="1" max="65536" value="5" required />
-              <span class="hint">基于镜像时不能小于镜像虚拟容量</span>
+              <label>最大内存 (MiB，balloon 上限)</label>
+              <input id="f-max-mem" type="number" min="128" step="64" value="${existing ? (existing.maxMemoryMiB || existing.memoryMiB) : 512}" />
+              <span class="hint">大于当前内存时启用 virtio balloon 热调整；运行中只能在不超过该上限内调整当前内存。</span>
             </div>
             <div class="field">
-              <label>基础镜像</label>
-              <select id="f-image">
-                <option value="">无（创建空白 qcow2 磁盘）</option>
-                ${images.map((im) => `<option value="${esc(im.id)}">${esc(im.name)}（虚拟 ${fmtBytes(im.virtualSizeBytes)}）</option>`).join('')}
-              </select>
+              <label>固件</label>
+              <select id="f-firmware">${optsHtml([['bios', 'BIOS (SeaBIOS)'], ['uefi', 'UEFI (OVMF pflash + NVRAM)']], existing ? (existing.firmware || 'bios') : 'bios')}</select>
             </div>
             <div class="field">
-              <label>桥接网络</label>
-              <select id="f-net">${netOpts.map((b) => `<option value="${esc(b.name)}">${esc(b.name)}${b.cidr ? ' · ' + esc(b.cidr) : ''}</option>`).join('')}</select>
+              <label class="check-row"><input id="f-autostart" type="checkbox" ${existing && existing.autoStart ? 'checked' : ''} /> <span>宿主机/服务启动时自动开机</span></label>
+            </div>
+            <div class="field">
+              <label class="check-row"><input id="f-boot-menu" type="checkbox" ${existing && existing.bootMenu ? 'checked' : ''} /> <span>启用启动菜单 (bootmenu)</span></label>
+            </div>
+            <div class="field field-full">
+              <label>引导顺序（可选，逗号分隔）</label>
+              <input id="f-boot-order" placeholder="留空自动（如 hd,cdrom,network 或 cdrom,hd）" value="${esc(existing && existing.bootOrder ? existing.bootOrder.join(',') : '')}" />
+              <span class="hint">可选 hd、cdrom、network、fd；留空时默认硬盘优先，挂载首次 ISO 时首次启动光驱优先。</span>
             </div>
             <div class="field field-full">
               <label>首次启动 ISO 镜像（可选）</label>
-              <select id="f-iso">
-                <option value="">不使用 ISO（从硬盘启动）</option>
-                ${isos.map((iso) => `<option value="${esc(iso.path)}" ${wantedISO === iso.path ? 'selected' : ''}>${esc(iso.name)}（${fmtBytes(iso.size)}）</option>`).join('')}
-              </select>
-              <span class="hint">选择后虚拟机首次启动优先从光驱引导，启动后自动切换为磁盘优先；ISO 文件需位于 <span class="mono">/data</span> 目录（可在 <a href="#/files">文件管理</a> 上传 .iso 文件）。</span>
-            </div>
-            <div class="field field-full" id="pci-section">
-              <label>PCIe 设备直通（可选，多选）</label>
-              <div class="small muted mb-8">宿主机 IOMMU:
-                <span class="badge ${pciMeta.iommuEnabled ? 'badge-running' : 'badge-warning'}">${pciMeta.iommuEnabled ? '已检测到' : '未检测到'}</span>
-                · VFIO: <span class="badge ${pciMeta.vfioAvailable ? 'badge-running' : 'badge-warning'}">${pciMeta.vfioAvailable ? '可用' : '不可用'}</span>
-              </div>
-              ${pciHtml}
-              <span class="hint">可绑定 GPU、网卡、NVMe/SSD 等 PCI/PCIe 设备；需宿主机开启 IOMMU（Intel VT-d / AMD-Vi）并启用 VFIO。同一 IOMMU 组内的设备建议一并勾选，同一设备不能同时分配给多台虚拟机。</span>
-            </div>
-            <div class="field">
-              <label>显示与访问</label>
-              <input value="VNC 自动分配端口 · Web VNC 控制台（virtagent 代理）" disabled />
+              <select id="f-iso">${isoOpts.join('')}</select>
+              <span class="hint">ISO 文件需位于 <span class="mono">/data</span> 目录（可在 <a href="#/files">文件管理</a> 上传）。</span>
             </div>
           </div>
+
+          <div class="form-section-title">CPU 型号与拓扑</div>
+          <div class="form-grid">
+            <div class="field">
+              <label>CPU 模式</label>
+              <select id="f-cpu-mode">${optsHtml([['', '默认（KVM=host-passthrough / TCG 默认）'], ['host-passthrough', 'host-passthrough'], ['host-model', 'host-model'], ['maximum', 'maximum'], ['custom', 'custom']], existing ? (existing.cpuMode || '') : '')}</select>
+            </div>
+            <div class="field">
+              <label>CPU 型号</label>
+              <input id="f-cpu-model" placeholder="custom 模式必填，如 qemu64 / Skylake-Server" value="${esc(existing ? (existing.cpuModel || '') : '')}" />
+            </div>
+            <div class="field"><label>Sockets</label><input id="f-cpu-sockets" type="number" min="1" max="128" value="${existing && existing.cpuSockets ? existing.cpuSockets : ''}" placeholder="0=不指定拓扑" /></div>
+            <div class="field"><label>Cores</label><input id="f-cpu-cores" type="number" min="1" max="128" value="${existing && existing.cpuCores ? existing.cpuCores : ''}" placeholder="0=不指定拓扑" /></div>
+            <div class="field"><label>Threads</label><input id="f-cpu-threads" type="number" min="1" max="128" value="${existing && existing.cpuThreads ? existing.cpuThreads : ''}" placeholder="0=不指定拓扑" /></div>
+            <div class="field field-full"><span class="hint">填写拓扑时 sockets × cores × threads 必须等于 vCPU 数量；留空表示不生成 topology。</span></div>
+          </div>
+
+          <div class="form-section-title">磁盘（多磁盘、总线/缓存/IO）</div>
+          <div class="form-grid">
+            <div class="field">
+              <label>主磁盘容量 (GiB) *</label>
+              <input id="f-disk" type="number" min="1" max="65536" value="${esc((primaryDisk && primaryDisk.sizeGiB) || 5)}" required />
+              <span class="hint">基于镜像时不能小于镜像虚拟容量；编辑时只能扩容不能缩容</span>
+            </div>
+            <div class="field">
+              <label>主磁盘基础镜像</label>
+              <select id="f-image">${diskImageOpts((primaryDisk && primaryDisk.imageId) || (existing && existing.imageId) || '')}</select>
+            </div>
+            <div class="field">
+              <label>主磁盘格式</label>
+              <select id="f-disk-format" ${isEdit ? 'disabled' : ''}>${optsHtml(DISK_FORMATS, (primaryDisk && primaryDisk.format) || 'qcow2')}</select>
+            </div>
+            <div class="field">
+              <label>主磁盘总线</label>
+              <select id="f-disk-bus">${optsHtml(DISK_BUSES, (primaryDisk && primaryDisk.bus) || 'virtio')}</select>
+            </div>
+            <div class="field">
+              <label>缓存模式 (cache)</label>
+              <select id="f-disk-cache">${optsHtml(DISK_CACHES, (primaryDisk && primaryDisk.cache) || '')}</select>
+            </div>
+            <div class="field">
+              <label>IO 模式</label>
+              <select id="f-disk-io">${optsHtml(DISK_IOS, (primaryDisk && primaryDisk.io) || '')}</select>
+            </div>
+            <div class="field">
+              <label>Discard</label>
+              <select id="f-disk-discard">${optsHtml(DISK_DISCARDS, (primaryDisk && primaryDisk.discard) || 'ignore')}</select>
+            </div>
+            <div class="field">
+              <label class="check-row"><input id="f-disk-readonly" type="checkbox" ${primaryDisk && primaryDisk.readonly ? 'checked' : ''} /> <span>主磁盘只读</span></label>
+            </div>
+            <input id="f-disk-path" type="hidden" value="${esc((primaryDisk && primaryDisk.path) || '')}" />
+            <div class="field field-full">
+              <div class="row"><label>附加磁盘</label><span class="spacer"></span><button type="button" class="btn btn-sm" onclick="vmAddDiskRow()">＋ 添加磁盘</button></div>
+              <div id="extra-disks">${extraDisks.map((d) => vmDiskRowHtml(d, true, true)).join('')}</div>
+              <span class="hint">可添加多块磁盘，支持 virtio/scsi/sata/ide/usb 总线、qcow2/raw 格式、cache/io/discard 与只读选项。</span>
+            </div>
+          </div>
+
+          <div class="form-section-title">网络（多网卡、型号/MAC）</div>
+          <div class="form-grid">
+            <div class="field">
+              <label>主网卡桥接网络</label>
+              <select id="f-net">${netOpts.map((b) => `<option value="${esc(b.name)}" ${(primaryNic && primaryNic.network) === b.name ? 'selected' : ''}>${esc(b.name)}${b.cidr ? ' · ' + esc(b.cidr) : ''}</option>`).join('')}</select>
+            </div>
+            <div class="field">
+              <label>主网卡型号</label>
+              <select id="f-nic-model">${optsHtml(NIC_MODELS, (primaryNic && primaryNic.model) || 'virtio')}</select>
+            </div>
+            <div class="field">
+              <label>主网卡 MAC</label>
+              <input id="f-nic-mac" placeholder="留空自动生成" value="${esc((primaryNic && primaryNic.mac) || '')}" ${isEdit && primaryNic && primaryNic.mac ? 'readonly' : ''} />
+            </div>
+            <div class="field field-full">
+              <div class="row"><label>附加网卡</label><span class="spacer"></span><button type="button" class="btn btn-sm" onclick="vmAddNicRow()">＋ 添加网卡</button></div>
+              <div id="extra-nics">${extraNics.map((n) => vmNICRowHtml(n, true, true)).join('')}</div>
+              <span class="hint">每张网卡自动分配独立 tap/MAC（也可指定 MAC），支持 virtio/e1000/e1000e/vmxnet3/rtl8139。</span>
+            </div>
+          </div>
+
+          <div class="form-section-title">显示 / VNC / 视频</div>
+          <div class="form-grid">
+            <div class="field"><label>VNC 监听地址</label><input id="f-vnc-listen" value="${esc(existing ? (existing.vncListen || '127.0.0.1') : '127.0.0.1')}" placeholder="127.0.0.1" /></div>
+            <div class="field"><label>VNC 固定端口 (5900-65535，0 自动)</label><input id="f-vnc-port" type="number" min="0" max="65535" value="${existing ? (existing.vncStaticPort || 0) : 0}" /></div>
+            <div class="field"><label>VNC 密码（最多 8 字符）</label><input id="f-vnc-password" type="password" maxlength="8" autocomplete="new-password" placeholder="${existing && existing.vncPasswordSet ? '已设置，留空保持不变' : '可选'}" /></div>
+            ${isEdit && existing && existing.vncPasswordSet ? '<div class="field"><label class="check-row"><input id="f-clear-vnc-password" type="checkbox" /> <span>清除已设置的后端 VNC 密码</span></label></div>' : ''}
+            <div class="field"><label>显卡型号</label><select id="f-video-model">${optsHtml([['virtio', 'virtio'], ['qxl', 'qxl'], ['vga', 'vga'], ['cirrus', 'cirrus'], ['bochs', 'bochs'], ['none', 'none（无显卡）']], existing ? (existing.videoModel || 'virtio') : 'virtio')}</select></div>
+            <div class="field"><label>显存 (KiB，0 默认；QXL/VGA 等生效)</label><input id="f-video-memory" type="number" min="0" max="1048576" value="${existing ? (existing.videoMemoryKB || 0) : 0}" /></div>
+            <div class="field"><label>显示器数量</label><input id="f-video-heads" type="number" min="1" max="16" value="${existing ? (existing.videoHeads || 1) : 1}" /></div>
+          </div>
+
+          <div class="form-section-title">USB / 输入设备</div>
+          <div class="form-grid">
+            <div class="field"><label class="check-row"><input id="f-usb-enabled" type="checkbox" ${existing && existing.usbEnabled ? 'checked' : ''} /> <span>启用 USB 控制器 (qemu-xhci)</span></label></div>
+            <div class="field"><label class="check-row"><input id="f-tablet" type="checkbox" ${existing && existing.inputTablet ? 'checked' : ''} /> <span>启用 USB tablet 绝对指针</span></label></div>
+            <div class="field field-full"><label>USB 透传设备（可选，vendor:product 逗号分隔，如 046d:c52b）</label><input id="f-usb-devices" value="${esc(usbText)}" placeholder="046d:c52b, 0781:5581" /></div>
+          </div>
+
+          <div class="form-section-title">cloud-init (NoCloud seed ISO)</div>
+          <div class="form-grid">
+            <div class="field field-full"><label class="check-row"><input id="f-ci-enabled" type="checkbox" ${ci && ci.enabled ? 'checked' : ''} /> <span>启用 cloud-init（生成 CIDATA seed.iso 并挂载为第二光驱，需 guest 内已安装 cloud-init）</span></label></div>
+            <div class="field"><label>主机名</label><input id="f-ci-hostname" placeholder="留空使用虚拟机名称" value="${esc((ci && ci.hostname) || '')}" /></div>
+            <div class="field"><label>用户名</label><input id="f-ci-user" value="${esc((ci && ci.username) || 'root')}" /></div>
+            <div class="field"><label>密码</label><input id="f-ci-password" type="password" autocomplete="new-password" placeholder="${ci && ci.passwordSet ? '已设置，留空保持不变' : '可选'}" /></div>
+            ${isEdit && ci && ci.passwordSet ? '<div class="field"><label class="check-row"><input id="f-ci-clear-password" type="checkbox" /> <span>清除已保存的 cloud-init 密码</span></label></div>' : ''}
+            <div class="field field-full"><label>SSH 公钥（每行一条）</label><textarea id="f-ci-keys" rows="3" placeholder="ssh-ed25519 AAAA... user@host">${esc(((ci && ci.sshKeys) || []).join('\n'))}</textarea></div>
+          </div>
+
+          <div class="field field-full" id="pci-section" style="margin-top:14px">
+            <label>PCIe 设备直通（可选，多选）</label>
+            <div class="small muted mb-8">宿主机 IOMMU:
+              <span class="badge ${pciMeta.iommuEnabled ? 'badge-running' : 'badge-warning'}">${pciMeta.iommuEnabled ? '已检测到' : '未检测到'}</span>
+              · VFIO: <span class="badge ${pciMeta.vfioAvailable ? 'badge-running' : 'badge-warning'}">${pciMeta.vfioAvailable ? '可用' : '不可用'}</span>
+            </div>
+            ${pciHtml}
+            <span class="hint">可绑定 GPU、网卡、NVMe/SSD 等 PCI/PCIe 设备；需宿主机开启 IOMMU（Intel VT-d / AMD-Vi）并启用 VFIO。同一设备不能同时分配给多台虚拟机。</span>
+          </div>
+
           <div id="create-error" class="form-error mt-16" style="display:none"></div>
           <div id="create-progress" class="mt-16" style="display:none">
             <div class="row"><span class="small muted" id="create-progress-msg">准备中…</span><span class="spacer"></span><span class="small mono" id="create-progress-pct">0%</span></div>
@@ -501,48 +715,199 @@
             <ul class="step-list mt-8" id="create-steps"></ul>
           </div>
           <div class="actions mt-16">
-            <button class="btn btn-primary" type="submit" id="create-btn">创建虚拟机</button>
-            <button class="btn" type="button" onclick="go('#/vms')">取消</button>
+            <button class="btn btn-primary" type="submit" id="create-btn">${isEdit ? '保存配置' : '创建虚拟机'}</button>
+            <button class="btn" type="button" onclick="go('${isEdit ? '#/vms/' + encodeURIComponent(existing.id) : '#/vms'}')">取消</button>
           </div>
         </form>
       </div>`);
+
+    window.vmAddDiskRow = function () {
+      const el = document.getElementById('extra-disks');
+      if (el) el.insertAdjacentHTML('beforeend', vmDiskRowHtml({ sizeGiB: 5, format: 'qcow2', bus: 'virtio', discard: 'ignore' }, false, true));
+    };
+    window.vmAddNicRow = function () {
+      const el = document.getElementById('extra-nics');
+      if (el) el.insertAdjacentHTML('beforeend', vmNICRowHtml({ model: 'virtio' }, false, true));
+    };
+
+    function collectDisks() {
+      const disks = [];
+      const primary = {
+        path: document.getElementById('f-disk-path').value,
+        sizeGiB: parseInt(document.getElementById('f-disk').value, 10),
+        format: document.getElementById('f-disk-format').value || 'qcow2',
+        bus: document.getElementById('f-disk-bus').value || 'virtio',
+        cache: document.getElementById('f-disk-cache').value,
+        io: document.getElementById('f-disk-io').value,
+        discard: document.getElementById('f-disk-discard').value || 'ignore',
+        readonly: document.getElementById('f-disk-readonly').checked,
+        imageId: document.getElementById('f-image').value,
+      };
+      disks.push(primary);
+      document.querySelectorAll('#extra-disks .vm-disk-row').forEach((row) => {
+        disks.push({
+          path: row.querySelector('.d-path').value,
+          sizeGiB: parseInt(row.querySelector('.d-size').value, 10),
+          format: row.querySelector('.d-format').value || 'qcow2',
+          bus: row.querySelector('.d-bus').value || 'virtio',
+          cache: row.querySelector('.d-cache').value,
+          io: row.querySelector('.d-io').value,
+          discard: row.querySelector('.d-discard').value || 'ignore',
+          readonly: row.querySelector('.d-readonly').checked,
+          imageId: row.querySelector('.d-image').value,
+        });
+      });
+      return disks;
+    }
+    function collectNICs() {
+      const nics = [{
+        network: document.getElementById('f-net').value,
+        model: document.getElementById('f-nic-model').value || 'virtio',
+        mac: document.getElementById('f-nic-mac').value.trim().toLowerCase(),
+      }];
+      document.querySelectorAll('#extra-nics .vm-nic-row').forEach((row) => {
+        nics.push({
+          network: row.querySelector('.n-network').value,
+          model: row.querySelector('.n-model').value || 'virtio',
+          mac: row.querySelector('.n-mac').value.trim().toLowerCase(),
+        });
+      });
+      return nics;
+    }
+    function collectUSB() {
+      const raw = document.getElementById('f-usb-devices').value.trim();
+      if (!raw) return [];
+      return raw.split(/[\s,;]+/).filter(Boolean).map((p) => {
+        const kv = p.split(':');
+        return { vendorId: kv[0] || '', productId: kv[1] || '' };
+      });
+    }
+    function collectCloudInit() {
+      const enabled = document.getElementById('f-ci-enabled').checked;
+      const ciObj = {
+        enabled,
+        hostname: document.getElementById('f-ci-hostname').value.trim(),
+        username: document.getElementById('f-ci-user').value.trim(),
+        password: document.getElementById('f-ci-password').value,
+        sshKeys: document.getElementById('f-ci-keys').value.split('\n').map((s) => s.trim()).filter(Boolean),
+      };
+      return ciObj;
+    }
+
     document.getElementById('create-form').onsubmit = async (ev) => {
       ev.preventDefault();
       const errEl = document.getElementById('create-error');
       const prog = document.getElementById('create-progress');
       const btn = document.getElementById('create-btn');
       errEl.style.display = 'none';
-      const req = {
-        name: document.getElementById('f-name').value.trim(),
+      const disks = collectDisks();
+      const nics = collectNICs();
+      const bootOrder = document.getElementById('f-boot-order').value.trim()
+        ? document.getElementById('f-boot-order').value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+        : [];
+      const ciObj = collectCloudInit();
+      const vncPw = document.getElementById('f-vnc-password').value;
+      const common = {
         description: document.getElementById('f-desc').value.trim(),
         vcpus: parseInt(document.getElementById('f-vcpu').value, 10),
         memoryMiB: parseInt(document.getElementById('f-mem').value, 10),
-        diskSizeGiB: parseInt(document.getElementById('f-disk').value, 10),
-        imageId: document.getElementById('f-image').value,
+        maxMemoryMiB: parseInt(document.getElementById('f-max-mem').value, 10) || parseInt(document.getElementById('f-mem').value, 10),
+        firmware: document.getElementById('f-firmware').value,
+        cpuMode: document.getElementById('f-cpu-mode').value,
+        cpuModel: document.getElementById('f-cpu-model').value.trim(),
+        cpuSockets: parseInt(document.getElementById('f-cpu-sockets').value, 10) || 0,
+        cpuCores: parseInt(document.getElementById('f-cpu-cores').value, 10) || 0,
+        cpuThreads: parseInt(document.getElementById('f-cpu-threads').value, 10) || 0,
+        bootOrder,
+        bootMenu: document.getElementById('f-boot-menu').checked,
+        autoStart: document.getElementById('f-autostart').checked,
         isoPath: document.getElementById('f-iso').value,
-        network: document.getElementById('f-net').value,
         pciDevices: Array.from(document.querySelectorAll('input[name="f-pci"]:checked')).map((el) => el.value),
+        disks,
+        nics,
+        vncListen: document.getElementById('f-vnc-listen').value.trim(),
+        vncStaticPort: parseInt(document.getElementById('f-vnc-port').value, 10) || 0,
+        videoModel: document.getElementById('f-video-model').value,
+        videoMemoryKB: parseInt(document.getElementById('f-video-memory').value, 10) || 0,
+        videoHeads: parseInt(document.getElementById('f-video-heads').value, 10) || 1,
+        usbEnabled: document.getElementById('f-usb-enabled').checked,
+        inputTablet: document.getElementById('f-tablet').checked,
+        usbDevices: collectUSB(),
       };
-      btn.disabled = true; prog.style.display = 'block';
+      btn.disabled = true;
       try {
-        const resp = await api('/vms', { method: 'POST', body: req });
-        const task = await pollTask(resp.taskId, (t) => {
-          document.getElementById('create-progress-msg').textContent = t.message || t.status;
-          document.getElementById('create-progress-pct').textContent = (t.progress || 0) + '%';
-          document.getElementById('create-progress-bar').style.width = (t.progress || 0) + '%';
-          document.getElementById('create-steps').innerHTML = (t.steps || []).slice(-6).map((s) => `<li>[${esc(s.status)}] ${esc(s.message || s.name)}</li>`).join('');
-        });
-        if (task.status !== 'succeeded') throw new Error(task.error || '创建失败');
-        const vm = task.result || {};
-        toast('虚拟机 ' + (vm.name || req.name) + ' 创建成功', 'ok');
-        state.screenshotUrl = null; state.screenshotFor = null;
-        go('#/vms/' + encodeURIComponent(vm.id || resp.taskId));
+        if (!isEdit) {
+          const req = Object.assign({
+            name: document.getElementById('f-name').value.trim(),
+            diskSizeGiB: disks[0] ? disks[0].sizeGiB : 5,
+            imageId: disks[0] ? disks[0].imageId : '',
+            network: nics[0] ? nics[0].network : '',
+          }, common);
+          if (vncPw) req.vncPassword = vncPw;
+          if (ciObj.enabled) req.cloudInit = ciObj;
+          prog.style.display = 'block';
+          const resp = await api('/vms', { method: 'POST', body: req });
+          const task = await pollTask(resp.taskId, (t) => {
+            document.getElementById('create-progress-msg').textContent = t.message || t.status;
+            document.getElementById('create-progress-pct').textContent = (t.progress || 0) + '%';
+            document.getElementById('create-progress-bar').style.width = (t.progress || 0) + '%';
+            document.getElementById('create-steps').innerHTML = (t.steps || []).slice(-6).map((s) => `<li>[${esc(s.status)}] ${esc(s.message || s.name)}</li>`).join('');
+          });
+          if (task.status !== 'succeeded') throw new Error(task.error || '创建失败');
+          const vm = task.result || {};
+          toast('虚拟机 ' + (vm.name || req.name) + ' 创建成功', 'ok');
+          state.screenshotUrl = null; state.screenshotFor = null;
+          go('#/vms/' + encodeURIComponent(vm.id || resp.taskId));
+        } else {
+          const req = Object.assign({}, common);
+          if (vncPw) req.vncPassword = vncPw;
+          if (document.getElementById('f-clear-vnc-password') && document.getElementById('f-clear-vnc-password').checked) req.clearVncPassword = true;
+          if (document.getElementById('f-ci-clear-password') && document.getElementById('f-ci-clear-password').checked) req.clearCloudInitPassword = true;
+          if (ciObj.enabled || (existing && existing.cloudInit)) req.cloudInit = ciObj;
+          const vm = await api('/vms/' + encodeURIComponent(existing.id), { method: 'PUT', body: req });
+          toast('虚拟机配置已更新', 'ok');
+          state.screenshotUrl = null; state.screenshotFor = null;
+          go('#/vms/' + encodeURIComponent(vm.id));
+        }
       } catch (e) {
         errEl.textContent = e.message; errEl.style.display = 'block';
         btn.disabled = false;
       }
     };
   }
+
+  async function viewVMCreate() { return viewVMForm(null); }
+  async function viewVMEdit(vmId) { return viewVMForm(vmId); }
+
+  window.vmSnapshotCreate = async function (id) {
+    const nameEl = document.getElementById('vm-snap-name');
+    const descEl = document.getElementById('vm-snap-desc');
+    const name = (nameEl && nameEl.value || '').trim();
+    if (!name) { toast('请输入快照名称', 'error'); return; }
+    try {
+      await api('/vms/' + encodeURIComponent(id) + '/snapshots', { method: 'POST', body: { name, description: (descEl && descEl.value || '').trim() } });
+      toast('快照 ' + name + ' 已创建', 'ok');
+      if (nameEl) nameEl.value = '';
+      if (descEl) descEl.value = '';
+      if (state.reload) await state.reload();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+  window.vmSnapshotRevert = async function (id, name) {
+    if (!confirm('确认将虚拟机恢复到快照「' + name + '」？当前磁盘状态将被覆盖。')) return;
+    try {
+      await api('/vms/' + encodeURIComponent(id) + '/snapshots/' + encodeURIComponent(name) + '/revert', { method: 'POST' });
+      toast('已恢复到快照 ' + name, 'ok');
+      if (state.reload) await state.reload();
+    } catch (e) { toast(e.message, 'error'); }
+  };
+  window.vmSnapshotDelete = async function (id, name) {
+    if (!confirm('确认删除快照「' + name + '」？')) return;
+    try {
+      await api('/vms/' + encodeURIComponent(id) + '/snapshots/' + encodeURIComponent(name), { method: 'DELETE' });
+      toast('快照 ' + name + ' 已删除', 'ok');
+      if (state.reload) await state.reload();
+    } catch (e) { toast(e.message, 'error'); }
+  };
 
   async function vmAction(id, action) {
     const labels = { start: '启动', stop: '关机', 'force-stop': '强制停止', reboot: '重启' };
@@ -555,6 +920,26 @@
     if (state.reload) state.reload();
   }
   window.vmAction = vmAction;
+  window.vmClone = async function (id, name) {
+    const newName = prompt('请输入克隆后的新虚拟机名称', name + '-clone');
+    if (newName === null) return;
+    const clean = newName.trim();
+    if (!clean) { toast('请输入新虚拟机名称', 'error'); return; }
+    if (!confirm('离线克隆会先停止源虚拟机（如正在运行），克隆磁盘完成后自动重新启动源虚拟机。是否继续？')) return;
+    try {
+      toast('正在克隆虚拟机，请稍候…', 'ok');
+      const resp = await api('/vms/' + encodeURIComponent(id) + '/clone', { method: 'POST', body: { name: clean } });
+      const task = await pollTask(resp.taskId);
+      if (task.status !== 'succeeded') throw new Error(task.error || '克隆失败');
+      const vm = task.result || {};
+      toast('虚拟机 ' + (vm.name || clean) + ' 克隆完成', 'ok');
+      state.screenshotUrl = null; state.screenshotFor = null;
+      go('#/vms/' + encodeURIComponent(vm.id || resp.taskId));
+    } catch (e) {
+      toast(e.message, 'error');
+      if (state.reload) state.reload();
+    }
+  };
   async function vmEjectISO(id) {
     if (!confirm('确认弹出该虚拟机挂载的 ISO 镜像？弹出后虚拟机下次启动将仅从硬盘引导。')) return;
     try {
@@ -783,6 +1168,8 @@
       try { const l = await api('/vms/' + encodeURIComponent(vm.id) + '/log?tail=8192'); logText = l.log || ''; } catch (e) { logText = ''; }
       let fetchedShare = null;
       try { fetchedShare = await api('/vms/' + encodeURIComponent(vm.id) + '/vnc-share'); } catch (e) { fetchedShare = null; }
+      let snapshots = [];
+      try { snapshots = (await api('/vms/' + encodeURIComponent(vm.id) + '/snapshots')).snapshots || []; } catch (e) { snapshots = []; }
       const rt = vm.runtime || {};
       const active = !!rt.active;
       const id = encodeURIComponent(vm.id);
@@ -797,6 +1184,18 @@
           <div class="split">
             <div>
               <div class="card" id="vm-config-card"></div>
+              <div class="card" id="vm-snapshots-card">
+                <div class="card-title">快照 <span class="small muted">离线内部快照 · qcow2 磁盘 + UEFI NVRAM</span></div>
+                <div id="vm-snapshots-list"><span class="muted small">加载中…</span></div>
+                <div class="form-grid mt-16">
+                  <div class="field"><label>新快照名称</label><input id="vm-snap-name" placeholder="如 before-upgrade" /></div>
+                  <div class="field"><label>描述</label><input id="vm-snap-desc" placeholder="可选" /></div>
+                </div>
+                <div class="actions mt-16">
+                  <button class="btn btn-primary" type="button" onclick="vmSnapshotCreate('${id}')">创建快照</button>
+                  <span class="small muted">创建/恢复/删除快照需先关闭虚拟机；运行中请在关机后操作。</span>
+                </div>
+              </div>
               <div class="card" id="vm-console-card"></div>
               <div class="card" id="vm-share-card">
                 <div class="card-title">VNC 开放链接 <span class="small muted">原生 VNC 客户端 · virtagentd 代理</span></div>
@@ -863,6 +1262,8 @@
           </div>
           <div class="actions">
             <button class="btn" onclick="go('#/vms')">返回列表</button>
+            <a class="btn" href="#/vms/${id}/edit">编辑配置</a>
+            <button class="btn" onclick="vmClone('${id}','${esc(vm.name)}')">克隆</button>
             ${active ? `<button class="btn btn-primary" onclick="openVncConsole('${id}','${esc(vm.name)}')">VNC 控制台</button>` : ''}
             ${vm.isoPath ? `<button class="btn" onclick="vmEjectISO('${id}')">弹出 ISO</button>` : ''}
             ${active
@@ -874,24 +1275,48 @@
           </div>
         </div>`);
       setHTML('vm-last-error', vm.lastError ? `<div class="form-error mb-16">最近错误：${esc(vm.lastError)}</div>` : '');
+      const disks = (vm.disks && vm.disks.length) ? vm.disks : [{ sizeGiB: vm.diskSizeGiB, format: 'qcow2', bus: 'virtio', path: vm.diskPath, imageId: vm.imageId }];
+      const nics = (vm.nics && vm.nics.length) ? vm.nics : [{ network: vm.network, model: 'virtio', mac: vm.mac, tapName: vm.tapName }];
+      const maxMem = vm.maxMemoryMiB || vm.memoryMiB;
+      const cpuDesc = `${vm.vcpus} vCPU` + ((vm.cpuMode || vm.cpuModel || vm.cpuSockets) ? ` · ${vm.cpuMode || '默认'}${vm.cpuModel ? ' / ' + vm.cpuModel : ''}${vm.cpuSockets ? ` · ${vm.cpuSockets}×${vm.cpuCores}×${vm.cpuThreads}` : ''}` : '');
+      const bootDesc = (vm.bootOrder && vm.bootOrder.length) ? vm.bootOrder.join(' → ') + (vm.bootMenu ? ' · 启动菜单' : '') : (vm.isoFirstBoot ? '首次光驱优先，之后硬盘优先' : '硬盘优先') + (vm.bootMenu ? ' · 启动菜单' : '');
+      const ciDesc = vm.cloudInit ? (vm.cloudInit.enabled ? `已启用 · 主机 ${esc(vm.cloudInit.hostname || '-')} · 用户 ${esc(vm.cloudInit.username || 'root')} · 密码${vm.cloudInit.passwordSet ? '已设置' : '未设置'} · ${((vm.cloudInit.sshKeys || []).length)} 个公钥` : '未启用') : '未启用';
       setHTML('vm-config-card', `
         <div class="card-title">配置信息</div>
         <div class="kv">
           <div class="k">名称</div><div>${esc(vm.name)}</div>
           <div class="k">状态</div><div>${statusBadge(vm.state)} ${vm.stateReason ? '<span class="small muted">' + esc(vm.stateReason) + '</span>' : ''}</div>
-          <div class="k">vCPU</div><div>${vm.vcpus}</div>
-          <div class="k">内存</div><div>${vm.memoryMiB} MiB</div>
-          <div class="k">磁盘容量</div><div>${vm.diskSizeGiB} GiB</div>
-          <div class="k">磁盘路径</div><div class="mono small">${esc(vm.diskPath)}</div>
+          <div class="k">vCPU</div><div>${esc(cpuDesc)}</div>
+          <div class="k">内存</div><div>${vm.memoryMiB} MiB（最大 ${maxMem} MiB，virtio balloon）</div>
+          <div class="k">固件</div><div>${esc((vm.firmware || 'bios').toUpperCase())}</div>
+          <div class="k">磁盘</div><div>${disks.map((d) => `<div class="small"><span class="badge badge-info mono">${esc(d.targetDev || 'disk')}</span> ${d.sizeGiB} GiB · ${esc(d.format || 'qcow2')} · ${esc(d.bus || 'virtio')}${d.cache ? ' · cache=' + esc(d.cache) : ''}${d.io ? ' · io=' + esc(d.io) : ''}${d.discard && d.discard !== 'ignore' ? ' · discard=' + esc(d.discard) : ''}${d.readonly ? ' · 只读' : ''}${d.imageId ? ' · 镜像 ' + esc(d.imageId) : ''}</div>`).join('')}</div>
+          <div class="k">磁盘路径</div><div class="mono small">${disks.map((d) => esc(d.path || '-')).join('<br />')}</div>
           <div class="k">基础镜像</div><div>${vm.imageId ? `<span class="mono small">${esc(vm.imageId)}</span>` : '<span class="muted">无（空白磁盘）</span>'}</div>
           <div class="k">ISO 镜像</div><div>${vm.isoPath ? `<span class="mono small">${esc(vm.isoPath)}</span>${vm.isoFirstBoot ? ' <span class="badge badge-info">首次启动优先光驱</span>' : ' <span class="badge badge-stopped">磁盘优先</span>'}` : '<span class="muted">未挂载</span>'}</div>
+          <div class="k">引导顺序</div><div>${esc(bootDesc)}</div>
           <div class="k">PCIe 直通</div><div>${(vm.pciDevices && vm.pciDevices.length) ? vm.pciDevices.map((a) => `<span class="badge badge-info mono">${esc(a)}</span>`).join(' ') : '<span class="muted">无</span>'}</div>
-          <div class="k">桥接网络</div><div>${esc(vm.network)}</div>
-          <div class="k">MAC / TAP</div><div class="mono small">${esc(vm.mac)} / ${esc(vm.tapName)}</div>
+          <div class="k">网卡</div><div>${nics.map((n) => `<div class="small">${esc(n.network)} · ${esc(n.model || 'virtio')} · MAC <span class="mono">${esc(n.mac || '-')}</span> · TAP <span class="mono">${esc(n.tapName || '-')}</span></div>`).join('')}</div>
+          <div class="k">显示 / VNC</div><div class="small">VNC ${esc(vm.vncListen || '-')}:${vm.vncStaticPort || (vm.vncPort || '自动')}${vm.vncPasswordSet ? ' · 密码已设置' : ''} · 显卡 ${esc(vm.videoModel || 'virtio')}${vm.videoMemoryKB ? ' ' + vm.videoMemoryKB + ' KiB' : ''} · ${vm.videoHeads || 1} 显示器</div>
+          <div class="k">USB / 输入</div><div class="small">USB 控制器 ${vm.usbEnabled ? '启用' : '关闭'} · tablet ${vm.inputTablet ? '启用' : '关闭'}${(vm.usbDevices && vm.usbDevices.length) ? ' · ' + vm.usbDevices.map((u) => esc(u.vendorId + ':' + u.productId)).join(', ') : ''}</div>
+          <div class="k">cloud-init</div><div class="small">${ciDesc}</div>
+          <div class="k">自动启动</div><div>${vm.autoStart ? '是' : '否'}</div>
           <div class="k">串口日志</div><div class="mono small">${esc(vm.serialLog)}</div>
           <div class="k">创建时间</div><div>${fmtTime(vm.createdAt)}</div>
           <div class="k">更新时间</div><div>${fmtTime(vm.updatedAt)}</div>
         </div>`);
+      const snapsEl = document.getElementById('vm-snapshots-list');
+      if (snapsEl) {
+        snapsEl.innerHTML = snapshots.length
+          ? `<div class="table-wrap"><table><thead><tr><th>名称</th><th>描述</th><th>创建时间</th><th class="right">操作</th></tr></thead><tbody>${snapshots.map((sn) => `<tr>
+              <td><strong>${esc(sn.name)}</strong>${sn.current ? ' <span class="badge badge-running">当前</span>' : ''}</td>
+              <td class="small muted">${esc(sn.description || '-')}</td>
+              <td class="small muted">${fmtTime(sn.createdAt)}</td>
+              <td class="right"><div class="actions" style="justify-content:flex-end">
+                <button class="btn btn-sm" ${active ? 'disabled' : ''} onclick="vmSnapshotRevert('${id}','${esc(sn.name)}')">恢复</button>
+                <button class="btn btn-sm btn-danger" ${active ? 'disabled' : ''} onclick="vmSnapshotDelete('${id}','${esc(sn.name)}')">删除</button>
+              </div></td></tr>`).join('')}</tbody></table></div>`
+          : '<div class="muted small">暂无快照</div>';
+      }
       setHTML('vm-console-card', `
         <div class="card-title">VNC 实时控制台 <span class="small muted">WebSocket RFB · virtagent 代理</span></div>
         <div class="row">
@@ -1355,6 +1780,282 @@
   }
   window.deleteBridge = deleteBridge;
 
+  // ---------- scheduled tasks ----------
+  const scheduleState = { editingId: '', logId: '', schedules: [], formBusy: false };
+  const scheduleWeekdays = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+  function scheduleTypeText(t) {
+    const tod = t.timeOfDay || '--:--';
+    if (t.scheduleType === 'weekly') return '每周' + (scheduleWeekdays[t.weekday] || ('第' + (t.weekday || '?') + '天')) + ' ' + tod;
+    return '每天 ' + tod;
+  }
+  function scheduleStatusBadge(status) {
+    const map = {
+      running: ['badge-queued', '运行中'],
+      succeeded: ['badge-succeeded', '成功'],
+      failed: ['badge-failed', '失败'],
+      timeout: ['badge-warning', '超时'],
+      cancelled: ['badge-stopped', '已取消'],
+      never: ['badge-stopped', '未执行'],
+    };
+    const key = status || 'never';
+    const m = map[key] || ['badge-stopped', key];
+    return `<span class="badge ${m[0]}">${esc(m[1])}</span>`;
+  }
+  function fmtDurationMs(ms) {
+    const n = Number(ms || 0);
+    if (!isFinite(n) || n <= 0) return '0 ms';
+    if (n < 1000) return n + ' ms';
+    return (n / 1000).toFixed(1) + ' s';
+  }
+  function onScheduleTypeChange() {
+    const typeEl = document.getElementById('sched-type');
+    const wrap = document.getElementById('sched-weekday-wrap');
+    if (!typeEl || !wrap) return;
+    wrap.style.display = typeEl.value === 'weekly' ? '' : 'none';
+  }
+  function resetScheduleForm() {
+    scheduleState.editingId = '';
+    const form = document.getElementById('sched-form');
+    if (!form) return;
+    const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+    setVal('sched-name', '');
+    setVal('sched-desc', '');
+    setVal('sched-script', '');
+    setVal('sched-type', 'daily');
+    setVal('sched-time', '03:00');
+    setVal('sched-weekday', '1');
+    setVal('sched-timeout', '300');
+    setVal('sched-workdir', '');
+    const en = document.getElementById('sched-enabled');
+    if (en) en.checked = true;
+    const title = document.getElementById('sched-form-title');
+    if (title) title.textContent = '新建定时任务';
+    const btn = document.getElementById('sched-save-btn');
+    if (btn) btn.textContent = '创建任务';
+    const cancel = document.getElementById('sched-cancel-btn');
+    if (cancel) cancel.style.display = 'none';
+    const msg = document.getElementById('sched-form-msg');
+    if (msg) { msg.textContent = ''; msg.style.color = ''; }
+    onScheduleTypeChange();
+  }
+  function editSchedule(id) {
+    const t = (scheduleState.schedules || []).find(function (x) { return x.id === id; });
+    if (!t) { toast('未找到定时任务', 'error'); return; }
+    scheduleState.editingId = t.id;
+    const setVal = (eid, v) => { const el = document.getElementById(eid); if (el) el.value = v; };
+    setVal('sched-name', t.name || '');
+    setVal('sched-desc', t.description || '');
+    setVal('sched-script', t.script || '');
+    setVal('sched-type', t.scheduleType || 'daily');
+    setVal('sched-time', t.timeOfDay || '03:00');
+    setVal('sched-weekday', String(t.weekday || 1));
+    setVal('sched-timeout', String(t.timeoutSeconds || 300));
+    setVal('sched-workdir', t.workingDir || '');
+    const en = document.getElementById('sched-enabled');
+    if (en) en.checked = !!t.enabled;
+    const title = document.getElementById('sched-form-title');
+    if (title) title.textContent = '编辑定时任务';
+    const btn = document.getElementById('sched-save-btn');
+    if (btn) btn.textContent = '保存修改';
+    const cancel = document.getElementById('sched-cancel-btn');
+    if (cancel) cancel.style.display = '';
+    const msg = document.getElementById('sched-form-msg');
+    if (msg) { msg.textContent = ''; msg.style.color = ''; }
+    onScheduleTypeChange();
+    const formCard = document.querySelector('.sched-form-card');
+    if (formCard && formCard.scrollIntoView) formCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    const nameEl = document.getElementById('sched-name');
+    if (nameEl) nameEl.focus();
+  }
+  async function saveSchedule(ev) {
+    if (ev) ev.preventDefault();
+    if (scheduleState.formBusy) return;
+    const val = (id) => { const el = document.getElementById(id); return el ? el.value : ''; };
+    const payload = {
+      name: val('sched-name').trim(),
+      description: val('sched-desc').trim(),
+      script: val('sched-script'),
+      scheduleType: val('sched-type'),
+      timeOfDay: val('sched-time'),
+      weekday: parseInt(val('sched-weekday') || '0', 10) || 0,
+      timeoutSeconds: parseInt(val('sched-timeout') || '0', 10) || 0,
+      workingDir: val('sched-workdir').trim(),
+      enabled: !!(document.getElementById('sched-enabled') && document.getElementById('sched-enabled').checked),
+    };
+    const msg = document.getElementById('sched-form-msg');
+    const setMsg = (text, ok) => { if (msg) { msg.textContent = text; msg.style.color = ok ? '#7ef0a4' : '#fca5a5'; } };
+    if (!payload.name) { setMsg('请输入任务名称', false); return; }
+    if (!payload.script.trim()) { setMsg('请输入脚本内容', false); return; }
+    if (!payload.timeOfDay) { setMsg('请选择执行时间', false); return; }
+    const btn = document.getElementById('sched-save-btn');
+    scheduleState.formBusy = true;
+    if (btn) btn.disabled = true;
+    try {
+      if (scheduleState.editingId) {
+        await api('/schedules/' + encodeURIComponent(scheduleState.editingId), { method: 'PUT', body: payload });
+        toast('定时任务已更新', 'ok');
+      } else {
+        await api('/schedules', { method: 'POST', body: payload });
+        toast('定时任务已创建', 'ok');
+      }
+      resetScheduleForm();
+      await loadSchedules();
+    } catch (e) {
+      setMsg('保存失败：' + e.message, false);
+      toast(e.message, 'error');
+    } finally {
+      scheduleState.formBusy = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+  async function loadSchedules() {
+    const el = document.getElementById('sched-list');
+    if (!el) return;
+    try {
+      const data = await api('/schedules');
+      scheduleState.schedules = data.schedules || [];
+      if (!el) return;
+      if (!scheduleState.schedules.length) {
+        el.innerHTML = '<div class="card empty">暂无定时任务。点击“新建任务”创建每天或每周执行的后台脚本任务。</div>';
+        return;
+      }
+      el.innerHTML = `<div class="table-wrap"><table>
+        <thead><tr><th>任务 / 脚本</th><th>调度</th><th>启用</th><th>上次执行</th><th>下次执行</th><th style="min-width:220px">操作</th></tr></thead>
+        <tbody>${scheduleState.schedules.map(function (t) {
+          const firstLine = String(t.script || '').split('\n').find(function (l) { return l.trim() !== ''; }) || '';
+          const exitText = (t.lastExitCode !== undefined && t.lastExitCode !== null) ? ` · 退出码 ${t.lastExitCode}` : '';
+          const lastLine = t.lastRunAt
+            ? `${fmtTime(t.lastRunAt)} · ${fmtDurationMs(t.lastDurationMs)}${exitText}`
+            : '尚未执行';
+          return `<tr>
+            <td><strong>${esc(t.name)}</strong>${t.description ? `<div class="small muted">${esc(t.description)}</div>` : ''}<div class="small muted mono">${esc(firstLine.slice(0, 90))}</div><div class="small muted">超时 ${esc(t.timeoutSeconds || 0)}s${t.workingDir ? ' · ' + esc(t.workingDir) : ''}</div></td>
+            <td><span class="badge badge-info">${esc(scheduleTypeText(t))}</span></td>
+            <td><button class="btn btn-sm ${t.enabled ? '' : 'btn-ghost'}" type="button" onclick="toggleSchedule('${esc(t.id)}', ${!t.enabled})">${t.enabled ? '已启用 · 点击停用' : '已停用 · 点击启用'}</button></td>
+            <td>${scheduleStatusBadge(t.lastStatus)}<div class="small muted mt-8">${esc(lastLine)}</div>${t.lastError ? `<div class="small" style="color:#fca5a5">${esc(t.lastError)}</div>` : ''}<div class="small muted">累计 ${esc(t.runCount || 0)} 次</div></td>
+            <td class="small muted">${t.enabled && t.nextRunAt ? esc(fmtTime(t.nextRunAt)) : '—'}</td>
+            <td><div class="sched-actions">
+              <button class="btn btn-sm" type="button" onclick="editSchedule('${esc(t.id)}')">编辑</button>
+              <button class="btn btn-sm" type="button" onclick="runSchedule('${esc(t.id)}')">立即执行</button>
+              <button class="btn btn-sm" type="button" onclick="showScheduleLogs('${esc(t.id)}')">日志</button>
+              <button class="btn btn-sm btn-danger" type="button" onclick="deleteSchedule('${esc(t.id)}')">删除</button>
+            </div></td>
+          </tr>`;
+        }).join('')}</tbody></table></div>`;
+    } catch (e) {
+      if (el) el.innerHTML = `<div class="card"><div class="form-error">${esc(e.message)}</div></div>`;
+    }
+  }
+  async function toggleSchedule(id, enabled) {
+    try {
+      await api('/schedules/' + encodeURIComponent(id) + '/enabled', { method: 'PUT', body: { enabled: !!enabled } });
+      toast(enabled ? '定时任务已启用' : '定时任务已停用', 'ok');
+      await loadSchedules();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  async function runSchedule(id) {
+    try {
+      const resp = await api('/schedules/' + encodeURIComponent(id) + '/run', { method: 'POST' });
+      toast('已提交执行：任务 ' + String((resp && resp.taskId) || '').slice(0, 12), 'ok');
+      await loadSchedules();
+      if (scheduleState.logId === id) setTimeout(loadScheduleLogs, 900);
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  async function deleteSchedule(id) {
+    const t = (scheduleState.schedules || []).find(function (x) { return x.id === id; });
+    const name = t ? t.name : id;
+    if (!window.confirm('确定删除定时任务“' + name + '”及其运行日志？')) return;
+    try {
+      await api('/schedules/' + encodeURIComponent(id), { method: 'DELETE' });
+      toast('定时任务已删除', 'ok');
+      if (scheduleState.editingId === id) resetScheduleForm();
+      if (scheduleState.logId === id) { scheduleState.logId = ''; const box = document.getElementById('sched-logs'); if (box) box.innerHTML = ''; }
+      await loadSchedules();
+    } catch (e) { toast(e.message, 'error'); }
+  }
+  async function loadScheduleLogs() {
+    const id = scheduleState.logId;
+    const box = document.getElementById('sched-logs');
+    if (!id || !box) return;
+    try {
+      const data = await api('/schedules/' + encodeURIComponent(id) + '/runs?limit=20');
+      if (scheduleState.logId !== id) return;
+      const t = (scheduleState.schedules || []).find(function (x) { return x.id === id; });
+      const runs = data.runs || [];
+      box.innerHTML = `<div class="card">
+        <div class="card-title"><span>运行日志 · ${esc(t ? t.name : id)}</span><button class="btn btn-sm" type="button" onclick="closeScheduleLogs()">关闭日志</button></div>
+        ${runs.length ? runs.map(function (r) {
+          const exit = (r.exitCode !== undefined && r.exitCode !== null) ? ` · 退出码 ${r.exitCode}` : '';
+          return `<div class="sched-run">
+            <div class="row"><strong>${scheduleStatusBadge(r.status)}</strong><span class="small muted">${esc(fmtTime(r.startedAt))} · ${r.trigger === 'manual' ? '手动触发' : '定时触发'} · 耗时 ${esc(fmtDurationMs(r.durationMs))}${esc(exit)}</span></div>
+            ${r.error ? `<div class="small" style="color:#fca5a5;margin-top:6px">${esc(r.error)}</div>` : ''}
+            <pre>${esc(r.output || '(无输出)')}</pre>
+          </div>`;
+        }).join('') : '<div class="empty">暂无运行记录</div>'}
+      </div>`;
+    } catch (e) {
+      if (box) box.innerHTML = `<div class="card"><div class="form-error">${esc(e.message)}</div></div>`;
+    }
+  }
+  function showScheduleLogs(id) {
+    scheduleState.logId = id;
+    const box = document.getElementById('sched-logs');
+    if (box) box.innerHTML = '<div class="card"><div class="empty">加载运行日志…</div></div>';
+    loadScheduleLogs();
+  }
+  function closeScheduleLogs() {
+    scheduleState.logId = '';
+    const box = document.getElementById('sched-logs');
+    if (box) box.innerHTML = '';
+  }
+  window.onScheduleTypeChange = onScheduleTypeChange;
+  window.saveSchedule = saveSchedule;
+  window.resetScheduleForm = resetScheduleForm;
+  window.editSchedule = editSchedule;
+  window.toggleSchedule = toggleSchedule;
+  window.runSchedule = runSchedule;
+  window.deleteSchedule = deleteSchedule;
+  window.showScheduleLogs = showScheduleLogs;
+  window.closeScheduleLogs = closeScheduleLogs;
+
+  async function viewSchedules() {
+    scheduleState.editingId = '';
+    scheduleState.logId = '';
+    renderShell('schedules', '定时任务', `
+      <div class="page-head">
+        <div><h1>定时任务</h1><p>后台定时执行自定义 Shell 脚本：支持每天或每周指定时间、启用/停用、修改、删除、立即执行与运行日志</p></div>
+        <div class="actions">
+          <button class="btn" type="button" onclick="resetScheduleForm()">新建任务</button>
+          <button class="btn" type="button" onclick="refreshCurrentView()">刷新</button>
+        </div>
+      </div>
+      <div class="card sched-form-card">
+        <div class="card-title"><span id="sched-form-title">新建定时任务</span><span class="small muted">通过 /bin/sh -c 执行 · 脚本以 virtagentd 服务权限运行</span></div>
+        <form id="sched-form" class="form-grid" onsubmit="saveSchedule(event)">
+          <div class="field"><label>任务名称</label><input id="sched-name" maxlength="120" required placeholder="例如：每日清理临时文件" /></div>
+          <div class="field"><label>调度类型</label><select id="sched-type" onchange="onScheduleTypeChange()"><option value="daily">每天</option><option value="weekly">每周</option></select></div>
+          <div class="field"><label>执行时间（24 小时制）</label><input id="sched-time" type="time" required value="03:00" /></div>
+          <div class="field" id="sched-weekday-wrap" style="display:none"><label>星期</label><select id="sched-weekday"><option value="1">周一</option><option value="2">周二</option><option value="3">周三</option><option value="4">周四</option><option value="5">周五</option><option value="6">周六</option><option value="7">周日</option></select></div>
+          <div class="field"><label>超时时间（秒）</label><input id="sched-timeout" type="number" min="1" max="3600" value="300" /></div>
+          <div class="field"><label>工作目录（可选，绝对路径）</label><input id="sched-workdir" placeholder="例如 /data 或留空" /></div>
+          <div class="field field-full"><label>描述（可选）</label><input id="sched-desc" maxlength="2000" placeholder="任务用途说明" /></div>
+          <div class="field field-full"><label>脚本内容</label><textarea id="sched-script" class="sched-script" rows="8" required placeholder="#!/bin/sh&#10;echo &quot;hello from scheduled task&quot;"></textarea><div class="hint">可直接输入 Shell 脚本；环境变量 VIRTAGENT_SCHEDULE_ID / NAME / RUN_ID / TRIGGER 可用；单次输出最多保留 16 KiB。</div></div>
+          <div class="field field-full"><label class="check-row"><input type="checkbox" id="sched-enabled" checked /> 创建后立即启用</label></div>
+          <div class="field field-full"><div class="row">
+            <button class="btn btn-primary" type="submit" id="sched-save-btn">创建任务</button>
+            <button class="btn" type="button" id="sched-cancel-btn" onclick="resetScheduleForm()" style="display:none">取消编辑</button>
+            <span id="sched-form-msg" class="small"></span>
+          </div></div>
+        </form>
+      </div>
+      <div id="sched-list" class="mt-16"><div class="card empty">加载中…</div></div>
+      <div id="sched-logs" class="mt-16"></div>`);
+    resetScheduleForm();
+    state.reload = loadSchedules;
+    await loadSchedules();
+    addTimer(function () { loadSchedules(); }, 3000);
+  }
+
   // ---------- tasks ----------
   async function viewTasks() {
     renderShell('tasks', '任务中心', `
@@ -1814,6 +2515,413 @@
     addTimer(loadUpdate, 2500);
   }
 
+  // ---------- resource monitor ----------
+  const monitorState = { window: '1h', policySig: '', policyDirty: false, sampleBusy: false };
+
+  function monPct(v) {
+    const n = Number(v || 0);
+    if (!isFinite(n)) return 0;
+    return Math.max(0, Math.min(100, n));
+  }
+  function monBarRow(pct, small) {
+    const p = monPct(pct);
+    const cls = p >= 95 ? ' danger' : p >= 80 ? ' warn' : '';
+    return `<div class="bar-row"><div class="progress${small ? ' sm' : ''}${cls}"><div style="width:${p.toFixed(1)}%"></div></div><span class="mono small">${p.toFixed(1)}%</span></div>`;
+  }
+  function markMonitorGovernorDirty() { monitorState.policyDirty = true; }
+  function setMonitorWindow(value) {
+    monitorState.window = value || '1h';
+    loadMonitorHistory().catch(function () {});
+  }
+  function monitorChart(title, points, series, opts) {
+    opts = opts || {};
+    const fmtVal = opts.format || function (v) { return Number(v || 0).toFixed(1) + '%'; };
+    const fmtAxis = opts.axisFormat || fmtVal;
+    if (!points || !points.length) {
+      return `<div class="mon-chart"><div class="mon-chart-head"><strong>${esc(title)}</strong></div><div class="mon-chart-empty">暂无历史数据</div></div>`;
+    }
+    const w = 520, h = 150, padL = 46, padR = 10, padT = 12, padB = 24;
+    let minT = Infinity, maxT = -Infinity, maxV = 0;
+    points.forEach(function (p) {
+      const t = new Date(p.time).getTime();
+      if (!isNaN(t)) { if (t < minT) minT = t; if (t > maxT) maxT = t; }
+      series.forEach(function (s) {
+        const v = Number(p[s.key] || 0);
+        if (isFinite(v) && v > maxV) maxV = v;
+      });
+    });
+    if (!isFinite(minT)) { minT = 0; maxT = 1; }
+    const span = Math.max(1, maxT - minT);
+    const yMax = opts.max != null ? opts.max : Math.max(1, maxV * 1.2);
+    const sx = function (t) { return padL + ((t - minT) / span) * (w - padL - padR); };
+    const sy = function (v) { return (h - padB) - Math.min(1, Math.max(0, Number(v || 0) / yMax)) * (h - padT - padB); };
+    let svg = '';
+    for (let i = 0; i <= 2; i++) {
+      const y = padT + ((h - padT - padB) * i) / 2;
+      const val = yMax * (1 - i / 2);
+      svg += `<line class="grid-line" x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}"/>`;
+      svg += `<text class="axis-text" x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end">${esc(fmtAxis(val))}</text>`;
+    }
+    svg += `<text class="axis-text" x="${padL}" y="${h - 7}" text-anchor="start">${esc(fmtTimeShort(points[0].time))}</text>`;
+    svg += `<text class="axis-text" x="${w - padR}" y="${h - 7}" text-anchor="end">${esc(fmtTimeShort(points[points.length - 1].time))}</text>`;
+    series.forEach(function (s) {
+      const pts = points.map(function (p) {
+        const t = new Date(p.time).getTime();
+        return sx(isNaN(t) ? minT : t).toFixed(1) + ',' + sy(p[s.key]).toFixed(1);
+      }).join(' ');
+      svg += `<polyline fill="none" stroke="${esc(s.color)}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${pts}"/>`;
+    });
+    const last = points[points.length - 1] || {};
+    const legend = series.map(function (s) {
+      return `<span><span class="chart-dot" style="background:${esc(s.color)}"></span>${esc(s.label)} ${esc(fmtVal(last[s.key]))}</span>`;
+    }).join('');
+    return `<div class="mon-chart"><div class="mon-chart-head"><strong>${esc(title)}</strong><span class="small muted chart-legend">${legend}</span></div><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(title)}">${svg}</svg></div>`;
+  }
+
+  function updateMonitorPolicy(policy) {
+    policy = policy || {};
+    const info = document.getElementById('mon-policy-info');
+    const sel = document.getElementById('mon-governor');
+    const btn = document.getElementById('mon-governor-save');
+    if (!info || !sel) return;
+    const supported = !!policy.supported;
+    const govs = (policy.availableGovernors || []).slice();
+    const sig = String(supported) + '|' + govs.join(',');
+    if (monitorState.policySig !== sig) {
+      monitorState.policySig = sig;
+      sel.innerHTML = govs.length
+        ? govs.map(function (g) { return `<option value="${esc(g)}">${esc(g)}</option>`; }).join('')
+        : '<option value="">不可用</option>';
+    }
+    if (supported) {
+      sel.disabled = false;
+      if (btn) btn.disabled = false;
+      if (!monitorState.policyDirty && document.activeElement !== sel) {
+        sel.value = policy.governor || govs[0] || '';
+      }
+      const cpus = (policy.cpus || []).map(function (c) { return `CPU${esc(c.core)}: ${esc(c.governor || '-')}`; }).join(' · ');
+      const range = policy.minFrequencyKHz || policy.maxFrequencyKHz
+        ? `${fmtFreq(Number(policy.minFrequencyKHz || 0) / 1000)} ~ ${fmtFreq(Number(policy.maxFrequencyKHz || 0) / 1000)}`
+        : '—';
+      info.innerHTML = `<div class="kv">
+        <div class="k">当前策略</div><div><strong>${esc(policy.governor || '-')}</strong></div>
+        <div class="k">调频驱动</div><div>${esc(policy.driver || '-')}</div>
+        <div class="k">可用策略</div><div>${esc(govs.join(', ') || '-')}</div>
+        <div class="k">频率范围</div><div>${esc(range)}</div>
+        <div class="k">各 CPU 策略</div><div class="small mono">${cpus || '-'}</div>
+      </div>`;
+    } else {
+      sel.disabled = true;
+      if (btn) btn.disabled = true;
+      sel.innerHTML = '<option value="">当前系统不支持</option>';
+      info.innerHTML = `<div class="update-banner update-banner-warn">${esc(policy.message || '当前系统未提供 cpufreq 接口，无法设置 CPU 调度策略。')}</div>`;
+    }
+  }
+
+  function renderMonitorSnapshot(s) {
+    if (!document.getElementById('mon-summary')) return;
+    s = s || {};
+    const cpu = s.cpu || {}, mem = s.memory || {}, net = s.network || {}, disk = s.disk || {};
+    const osInfo = s.os || {}, hw = s.hardware || {}, sw = s.software || {}, settings = s.settings || {};
+    const cfg = s.config || {}, sysCfg = cfg.system || {};
+    const cores = cpu.cores || [];
+    const nics = net.interfaces || [];
+    const filesystems = disk.filesystems || [];
+    const tempList = s.temperatures || [];
+    const services = sw.services || [];
+    const cfgSnap = cfg.cpuPolicy || {};
+
+    document.getElementById('mon-summary').innerHTML = `
+      <div class="card stat"><div class="stat-label">CPU 使用率</div><div class="stat-value">${monPct(cpu.usagePercent).toFixed(1)}%</div><div class="stat-sub">${esc(fmtFreq(cpu.frequencyMhz))} · 负载 ${Number(cpu.load1 || 0).toFixed(2)}</div></div>
+      <div class="card stat"><div class="stat-label">内存使用率</div><div class="stat-value">${monPct(mem.usagePercent).toFixed(1)}%</div><div class="stat-sub">${esc(fmtBytes(mem.usedBytes))} / ${esc(fmtBytes(mem.totalBytes))}</div></div>
+      <div class="card stat"><div class="stat-label">网络实时速率</div><div class="stat-value" style="font-size:20px">↓ ${esc(fmtRate(net.rxRateBytesPerSec))}</div><div class="stat-sub">↑ ${esc(fmtRate(net.txRateBytesPerSec))} · 累计 ${esc(fmtBytes(Number(net.totalRxBytes || 0) + Number(net.totalTxBytes || 0)))}</div></div>
+      <div class="card stat"><div class="stat-label">磁盘最高占用率</div><div class="stat-value">${monPct(disk.maxUsagePercent).toFixed(1)}%</div><div class="stat-sub">${filesystems.length} 个文件系统</div></div>`;
+
+    const cpuEl = document.getElementById('mon-cpu');
+    if (cpuEl) {
+      cpuEl.innerHTML = `
+        ${monBarRow(cpu.usagePercent)}
+        <div class="mon-core-grid">
+          ${cores.length ? cores.map(function (c) {
+            return `<div class="mon-core"><div class="mon-core-head"><span>CPU${esc(c.id)}</span><span class="mono">${monPct(c.usagePercent).toFixed(0)}%</span></div>${monBarRow(c.usagePercent, true)}<div class="small muted mt-8">${esc(fmtFreq(c.frequencyMhz))}</div></div>`;
+          }).join('') : '<div class="muted small">暂无每核心数据</div>'}
+        </div>
+        <div class="kv mt-16">
+          <div class="k">主频（平均）</div><div>${esc(fmtFreq(cpu.frequencyMhz))}${cpu.minFrequencyMHz ? ` <span class="muted small">(${esc(fmtFreq(cpu.minFrequencyMHz))} ~ ${esc(fmtFreq(cpu.maxFrequencyMHz))})</span>` : ''}</div>
+          <div class="k">用户 / 系统</div><div>${monPct(cpu.userPercent).toFixed(1)}% / ${monPct(cpu.systemPercent).toFixed(1)}%</div>
+          <div class="k">I/O 等待 / 空闲</div><div>${monPct(cpu.iowaitPercent).toFixed(1)}% / ${monPct(cpu.idlePercent).toFixed(1)}%</div>
+          <div class="k">负载 (1/5/15 分钟)</div><div>${Number(cpu.load1 || 0).toFixed(2)} / ${Number(cpu.load5 || 0).toFixed(2)} / ${Number(cpu.load15 || 0).toFixed(2)}</div>
+          <div class="k">逻辑核心</div><div>${esc(cpu.logicalCores || 0)} · 进程 ${esc(cpu.running || 0)} 运行 / ${esc(cpu.processes || 0)} 总计</div>
+        </div>`;
+    }
+
+    const memEl = document.getElementById('mon-memory');
+    if (memEl) {
+      memEl.innerHTML = `
+        ${monBarRow(mem.usagePercent)}
+        <div class="kv mt-16">
+          <div class="k">物理内存</div><div>${esc(fmtBytes(mem.usedBytes))} / ${esc(fmtBytes(mem.totalBytes))}</div>
+          <div class="k">可用 / 空闲</div><div>${esc(fmtBytes(mem.availableBytes))} / ${esc(fmtBytes(mem.freeBytes))}</div>
+          <div class="k">缓存 / 缓冲</div><div>${esc(fmtBytes(mem.cachedBytes))} / ${esc(fmtBytes(mem.buffersBytes))}</div>
+          <div class="k">Swap 使用</div><div>${esc(fmtBytes(mem.swapUsedBytes))} / ${esc(fmtBytes(mem.swapTotalBytes))}</div>
+        </div>
+        ${Number(mem.swapTotalBytes || 0) > 0 ? monBarRow(mem.swapUsagePercent) : '<div class="small muted mt-8">未配置 Swap</div>'}`;
+    }
+
+    updateMonitorPolicy(s.cpuPolicy);
+
+    const hwEl = document.getElementById('mon-hardware');
+    if (hwEl) {
+      const cpuHw = hw.cpu || {};
+      const temps = tempList.length
+        ? tempList.map(function (t) { return `<span class="badge badge-info">${esc(t.type || t.name)} ${Number(t.tempC || 0).toFixed(1)}°C</span>`; }).join(' ')
+        : '<span class="muted small">未检测到温度传感器</span>';
+      hwEl.innerHTML = `<div class="kv">
+        <div class="k">CPU 型号</div><div>${esc(cpuHw.model || '-')}${cpuHw.vendor ? ` <span class="muted small">(${esc(cpuHw.vendor)})</span>` : ''}</div>
+        <div class="k">架构 / 核心</div><div>${esc(cpuHw.architecture || ctxArch(osInfo.architecture))} · ${esc(cpuHw.logicalCores || cpu.logicalCores || 0)} 线程${cpuHw.physicalCores ? ` / ${esc(cpuHw.physicalCores)} 物理核心` : ''}</div>
+        <div class="k">缓存</div><div>${cpuHw.cacheKb ? esc(cpuHw.cacheKb) + ' KiB' : '—'}</div>
+        <div class="k">调度驱动 / 策略</div><div>${esc(cpuHw.driver || '-')} / ${esc(cpuHw.governor || '-')}</div>
+        <div class="k">频率范围</div><div>${cpuHw.minFrequencyKHz ? esc(fmtFreq(cpuHw.minFrequencyKHz / 1000)) + ' ~ ' + esc(fmtFreq(cpuHw.maxFrequencyKHz / 1000)) : '—'}</div>
+        <div class="k">温度传感器</div><div class="row">${temps}</div></div>
+        <div class="kv mt-16">
+          <div class="k">操作系统</div><div>${esc(osInfo.prettyName || '-')}</div>
+          <div class="k">内核版本</div><div class="mono small">${esc(osInfo.kernelVersion || '-')}</div>
+          <div class="k">主机名</div><div>${esc(osInfo.hostname || '-')}</div>
+          <div class="k">架构</div><div>${esc(osInfo.architecture || '-')}</div>
+          <div class="k">系统运行时长</div><div>${esc(fmtUptime(osInfo.uptimeSeconds))}</div>
+        </div>`;
+    }
+
+    const netEl = document.getElementById('mon-network');
+    const netTotal = document.getElementById('mon-net-total');
+    if (netTotal) netTotal.textContent = `合计 ↓ ${fmtRate(net.rxRateBytesPerSec)} · ↑ ${fmtRate(net.txRateBytesPerSec)} · 累计 RX ${fmtBytes(net.totalRxBytes)} / TX ${fmtBytes(net.totalTxBytes)}`;
+    if (netEl) {
+      netEl.innerHTML = nics.length ? `<div class="table-wrap"><table><thead><tr><th>网卡</th><th>状态</th><th>地址 / MAC</th><th>速率</th><th>实时流量</th><th>累计 / 包</th><th>错误 / 丢包</th></tr></thead><tbody>${nics.map(function (n) {
+        const addrs = (n.addresses || []).join(', ');
+        return `<tr>
+          <td><strong>${esc(n.name)}</strong>${n.speedMbps ? `<div class="small muted">${esc(n.speedMbps)} Mbps</div>` : ''}</td>
+          <td>${esc(n.operState || '-')}</td>
+          <td class="small"><div class="mono">${esc(addrs || '-')}</div><div class="muted mono">${esc(n.mac || '-')}</div></td>
+          <td class="mono small">↓ ${esc(fmtRate(n.rxRateBytesPerSec))}<br/>↑ ${esc(fmtRate(n.txRateBytesPerSec))}</td>
+          <td class="small mono">RX ${esc(fmtBytes(n.rxBytes))}<br/>TX ${esc(fmtBytes(n.txBytes))}</td>
+          <td class="small mono">${esc(n.rxPackets || 0)} / ${esc(n.txPackets || 0)}</td>
+          <td class="small mono">${esc((Number(n.rxErrors || 0) + Number(n.txErrors || 0)))} / ${esc((Number(n.rxDropped || 0) + Number(n.txDropped || 0)))}</td>
+        </tr>`;
+      }).join('')}</tbody></table></div>` : '<div class="empty">暂无网卡统计数据</div>';
+    }
+
+    const diskEl = document.getElementById('mon-disk');
+    if (diskEl) {
+      diskEl.innerHTML = filesystems.length ? `<div class="table-wrap"><table><thead><tr><th>挂载点</th><th>设备 / 文件系统</th><th>使用率</th><th>已用 / 总计</th><th>可用</th></tr></thead><tbody>${filesystems.map(function (f) {
+        return `<tr>
+          <td><strong class="mono">${esc(f.mountpoint)}</strong></td>
+          <td class="small"><span class="mono">${esc(f.device || '-')}</span><div class="muted">${esc(f.fsType || '-')}</div></td>
+          <td style="min-width:170px">${monBarRow(f.usagePercent, true)}</td>
+          <td class="small mono">${esc(fmtBytes(f.usedBytes))} / ${esc(fmtBytes(f.totalBytes))}</td>
+          <td class="small mono">${esc(fmtBytes(f.availableBytes))}</td>
+        </tr>`;
+      }).join('')}</tbody></table></div>` : '<div class="empty">暂无文件系统数据</div>';
+    }
+
+    const swEl = document.getElementById('mon-software');
+    if (swEl) {
+      swEl.innerHTML = `<div class="kv">
+        <div class="k">VirtAgentOS</div><div>${esc(sw.virtagentVersion || '-')}</div>
+        <div class="k">libvirt</div><div>${esc(sw.libvirtVersion || '-')}</div>
+        <div class="k">QEMU</div><div class="small mono">${esc(sw.qemuVersion || '-')}</div>
+        <div class="k">SQLite</div><div>${esc(sw.sqliteVersion || settings.sqliteVersion || '-')}</div>
+        <div class="k">Go 运行时</div><div class="small mono">${esc(sw.goVersion || '-')}</div>
+        <div class="k">虚拟化加速</div><div>${esc(sw.accel || '-')} · ${sw.kvm ? 'KVM 可用' : 'TCG/无 KVM'}</div>
+      </div>
+      <div class="mt-16"><div class="small muted mb-16">系统服务状态</div>
+        ${services.length ? services.map(function (x) {
+          return `<div class="check-item"><span class="dot ${x.ok ? 'ok' : 'bad'}"></span><div><strong>${esc(x.name)}</strong> <span class="small muted">${esc(x.message)}</span></div></div>`;
+        }).join('') : '<div class="small muted">暂无服务状态</div>'}
+      </div>`;
+    }
+
+    const cfgEl = document.getElementById('mon-config');
+    if (cfgEl) {
+      const sv = settings;
+      cfgEl.innerHTML = `<div class="kv">
+        <div class="k">监听地址</div><div class="mono small">${esc(sysCfg.listen || '-')}</div>
+        <div class="k">数据目录</div><div class="mono small">${esc(sysCfg.dataDir || '-')}</div>
+        <div class="k">文件管理根目录</div><div class="mono small">${esc(sysCfg.fileRoot || '-')}</div>
+        <div class="k">默认网桥</div><div>${esc(sysCfg.bridge || '-')} (${esc(sysCfg.bridgeCidr || '-')})</div>
+        <div class="k">libvirt Socket</div><div class="mono small">${esc(sysCfg.libvirtSocket || '-')}</div>
+        <div class="k">VNC 监听</div><div class="mono small">${esc(sysCfg.vncListen || '-')} / ${esc(sysCfg.vncShareListen || '-')}</div>
+        <div class="k">监控记录</div><div>${sv.enabled ? '启用' : '停用'} · 每 ${esc(sv.intervalSeconds || 0)} 秒 · 保留 ${esc(sv.retentionDays || 0)} 天</div>
+        <div class="k">SQLite 数据库</div><div class="mono small">${esc(sv.databasePath || '-')}</div>
+        <div class="k">数据库大小 / 版本</div><div>${esc(fmtBytes(sv.databaseSizeBytes))} · SQLite ${esc(sv.sqliteVersion || '-')}</div>
+        <div class="k">采样记录</div><div>${esc(sv.sampleCount || 0)} 条指标 · ${esc(sv.networkSampleCount || 0)} 条网卡 · ${esc(sv.diskSampleCount || 0)} 条磁盘</div>
+        <div class="k">配置快照</div><div>${esc(sv.configSnapshotCount || 0)} 条${cfgSnap.governor ? ' · 最近策略 ' + esc(cfgSnap.governor) : ''}</div>
+        <div class="k">最近采样</div><div>${sv.latestSampleAt ? esc(fmtTime(sv.latestSampleAt)) : '—'}</div>
+        ${sv.lastSampleError ? `<div class="k">最近错误</div><div class="form-error">${esc(sv.lastSampleError)}</div>` : ''}
+      </div>`;
+    }
+  }
+
+  function ctxArch(arch) { return arch || '—'; }
+
+  async function loadMonitorSnapshot() {
+    if (!document.getElementById('mon-summary')) return;
+    try {
+      const snap = await api('/monitor/snapshot');
+      renderMonitorSnapshot(snap);
+    } catch (e) {
+      if (document.getElementById('mon-summary')) {
+        document.getElementById('mon-summary').innerHTML = `<div class="card" style="grid-column:1/-1"><div class="form-error">${esc(e.message)}</div></div>`;
+      }
+    }
+  }
+
+  async function loadMonitorHistory() {
+    if (!document.getElementById('mon-charts')) return;
+    try {
+      const h = await api('/monitor/history?window=' + encodeURIComponent(monitorState.window) + '&limit=240');
+      if (!document.getElementById('mon-charts')) return;
+      const pts = h.points || [];
+      const meta = document.getElementById('mon-history-meta');
+      if (meta) meta.textContent = `${monitorState.window} · ${pts.length} 个数据点 · ${h.bucketSeconds || 0} 秒聚合 · SQLite 记录`;
+      document.getElementById('mon-charts').innerHTML = [
+        monitorChart('CPU 使用率', pts, [{ key: 'cpuPercent', color: '#6f96ff', label: 'CPU' }], { max: 100 }),
+        monitorChart('内存使用率', pts, [{ key: 'memoryPercent', color: '#22d3ee', label: '内存' }], { max: 100 }),
+        monitorChart('网络吞吐', pts, [
+          { key: 'netRxRate', color: '#22c55e', label: 'RX' },
+          { key: 'netTxRate', color: '#f59e0b', label: 'TX' },
+        ], { format: fmtRate }),
+        monitorChart('磁盘最高占用率', pts, [{ key: 'diskPercent', color: '#a78bfa', label: '磁盘' }], { max: 100 }),
+      ].join('');
+    } catch (e) {
+      if (document.getElementById('mon-charts')) {
+        document.getElementById('mon-charts').innerHTML = `<div class="form-error" style="grid-column:1/-1">${esc(e.message)}</div>`;
+      }
+    }
+  }
+
+  async function loadMonitorConfigHistory() {
+    if (!document.getElementById('mon-config-history')) return;
+    try {
+      const data = await api('/monitor/config-history?limit=12');
+      const snaps = data.snapshots || [];
+      const el = document.getElementById('mon-config-history');
+      if (!el) return;
+      el.innerHTML = snaps.length ? `<div class="table-wrap"><table><thead><tr><th>时间</th><th>原因</th><th>CPU 策略</th><th>配置摘要</th></tr></thead><tbody>${snaps.map(function (sn) {
+        const c = sn.config || {};
+        const sys = c.system || {};
+        const pol = c.cpuPolicy || {};
+        return `<tr>
+          <td class="small muted">${esc(fmtTime(sn.time))}</td>
+          <td><span class="badge badge-info">${esc(sn.reason || '-')}</span></td>
+          <td class="small mono">${esc(pol.governor || '-')}</td>
+          <td class="small">${esc(sys.monitorIntervalSeconds || 0)}s / ${esc(sys.monitorRetentionDays || 0)}天 · ${esc((c.os || {}).prettyName || '-')}</td>
+        </tr>`;
+      }).join('')}</tbody></table></div>` : '<div class="muted small">暂无配置快照</div>';
+    } catch (e) {
+      const el = document.getElementById('mon-config-history');
+      if (el) el.innerHTML = `<div class="form-error">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function sampleMonitorNow() {
+    if (monitorState.sampleBusy) return;
+    monitorState.sampleBusy = true;
+    const btn = document.getElementById('mon-sample-btn');
+    if (btn) { btn.disabled = true; btn.textContent = '采样中…'; }
+    try {
+      await api('/monitor/sample', { method: 'POST' });
+      toast('已采样并写入 SQLite', 'ok');
+      await Promise.all([loadMonitorSnapshot(), loadMonitorHistory(), loadMonitorConfigHistory()]);
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      monitorState.sampleBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = '立即采样'; }
+    }
+  }
+
+  async function saveCPUGovernor() {
+    const sel = document.getElementById('mon-governor');
+    const msg = document.getElementById('mon-policy-msg');
+    if (!sel || sel.disabled) return;
+    const governor = sel.value;
+    if (!governor) return;
+    if (msg) { msg.style.color = ''; msg.textContent = '正在应用…'; }
+    try {
+      const pol = await api('/monitor/cpu-policy', { method: 'PUT', body: { governor: governor } });
+      monitorState.policyDirty = false;
+      const applied = (pol && pol.governor) || governor;
+      if (msg) { msg.style.color = '#7ef0a4'; msg.textContent = '已应用策略：' + applied; }
+      toast('CPU 调度策略已设置为 ' + applied, 'ok');
+      await Promise.all([loadMonitorSnapshot(), loadMonitorHistory(), loadMonitorConfigHistory()]);
+    } catch (e) {
+      if (msg) { msg.style.color = '#fca5a5'; msg.textContent = '设置失败：' + e.message; }
+      toast(e.message, 'error');
+    }
+  }
+
+  window.markMonitorGovernorDirty = markMonitorGovernorDirty;
+  window.setMonitorWindow = setMonitorWindow;
+  window.sampleMonitorNow = sampleMonitorNow;
+  window.saveCPUGovernor = saveCPUGovernor;
+
+  async function viewMonitor() {
+    monitorState.policyDirty = false;
+    monitorState.policySig = '';
+    renderShell('monitor', '资源监控', `
+      <div class="page-head">
+        <div><h1>资源监控</h1><p>实时 CPU、内存、网卡流量、磁盘占用率与 SQLite 历史数据记录</p></div>
+        <div class="actions">
+          <select id="mon-window" class="mon-select" aria-label="历史时间范围" onchange="setMonitorWindow(this.value)">
+            <option value="15m">最近 15 分钟</option>
+            <option value="1h">最近 1 小时</option>
+            <option value="6h">最近 6 小时</option>
+            <option value="24h">最近 24 小时</option>
+            <option value="7d">最近 7 天</option>
+          </select>
+          <button class="btn" id="mon-sample-btn" type="button" onclick="sampleMonitorNow()">立即采样</button>
+          <button class="btn" type="button" onclick="refreshCurrentView()">刷新</button>
+        </div>
+      </div>
+      <div id="mon-summary" class="grid grid-4 mon-grid"><div class="empty" style="grid-column:1/-1">加载中…</div></div>
+      <div class="grid grid-2 mon-grid mt-16">
+        <div class="card"><div class="card-title">CPU 使用率与主频</div><div id="mon-cpu">加载中…</div></div>
+        <div class="card"><div class="card-title">内存使用</div><div id="mon-memory">加载中…</div></div>
+      </div>
+      <div class="grid grid-2 mon-grid mt-16">
+        <div class="card">
+          <div class="card-title">CPU 调度策略 <span class="small muted">scaling_governor</span></div>
+          <div id="mon-policy-info"><span class="muted small">加载中…</span></div>
+          <div class="row mt-16">
+            <select id="mon-governor" class="mon-select" aria-label="CPU 调度策略" onchange="markMonitorGovernorDirty()"></select>
+            <button class="btn btn-primary btn-sm" id="mon-governor-save" type="button" onclick="saveCPUGovernor()">应用策略</button>
+            <span id="mon-policy-msg" class="small muted"></span>
+          </div>
+        </div>
+        <div class="card"><div class="card-title">系统硬件状态</div><div id="mon-hardware">加载中…</div></div>
+      </div>
+      <div class="card mt-16"><div class="card-title">实时网络流量 <span class="small muted" id="mon-net-total"></span></div><div id="mon-network">加载中…</div></div>
+      <div class="card mt-16"><div class="card-title">磁盘占用率</div><div id="mon-disk">加载中…</div></div>
+      <div class="card mt-16"><div class="card-title">历史趋势 <span class="small muted" id="mon-history-meta"></span></div><div id="mon-charts" class="mon-chart-grid">加载中…</div></div>
+      <div class="split mt-16">
+        <div>
+          <div class="card"><div class="card-title">软件与服务状态</div><div id="mon-software">加载中…</div></div>
+          <div class="card"><div class="card-title">系统配置信息 <span class="small muted">同步写入 SQLite 配置快照</span></div><div id="mon-config">加载中…</div></div>
+        </div>
+        <div class="card"><div class="card-title">配置快照记录</div><div id="mon-config-history">加载中…</div></div>
+      </div>`);
+    const winSel = document.getElementById('mon-window');
+    if (winSel) winSel.value = monitorState.window;
+    const reloadAll = async function () {
+      await Promise.all([loadMonitorSnapshot(), loadMonitorHistory(), loadMonitorConfigHistory()]);
+    };
+    state.reload = reloadAll;
+    await reloadAll();
+    addTimer(function () { loadMonitorSnapshot(); }, 2000);
+    addTimer(function () { loadMonitorHistory(); }, 10000);
+    addTimer(function () { loadMonitorConfigHistory(); }, 15000);
+  }
+
   // ---------- system ----------
   async function viewSystem() {
     renderShell('system', '系统状态', `
@@ -1906,13 +3014,16 @@
     switch (parts[0]) {
       case 'vms':
         if (parts[1] === 'new') { viewVMCreate(); return; }
+        if (parts[1] && parts[2] === 'edit') { viewVMEdit(parts[1]); return; }
         if (parts[1]) { state.screenshotFor = null; state.screenshotUrl = null; viewVMDetail(parts[1]); return; }
         viewVMs(); return;
       case 'images': viewImages(); return;
       case 'files': viewFiles(parts.slice(1).join('/')); return;
       case 'network': viewNetwork(); return;
       case 'tasks': viewTasks(); return;
+      case 'schedules': viewSchedules(); return;
       case 'update': viewUpdate(); return;
+      case 'monitor': viewMonitor(); return;
       case 'system': viewSystem(); return;
       default: location.hash = '#/vms'; return;
     }

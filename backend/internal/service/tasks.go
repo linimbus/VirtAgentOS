@@ -144,7 +144,7 @@ func (tm *TaskManager) Submit(typ, resourceType, resourceName, actor string, par
 			return
 		}
 		if err != nil {
-			tm.finish(id, nil, "error", err.Error())
+			tm.finish(id, result, "error", err.Error())
 			return
 		}
 		tm.finish(id, result, "", "")
@@ -182,10 +182,10 @@ func (tm *TaskManager) finish(id string, result any, errKind, errMsg string) {
 		t.Progress = 100
 		t.Message = "任务完成"
 		t.Steps = append(t.Steps, model.TaskStep{Name: "done", Status: "succeeded", Message: "任务完成", Time: now})
-		if result != nil {
-			if b, err := json.Marshal(result); err == nil {
-				t.Result = b
-			}
+	}
+	if result != nil {
+		if b, err := json.Marshal(result); err == nil {
+			t.Result = b
 		}
 	}
 	tm.saveLocked(t)
